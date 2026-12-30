@@ -1,0 +1,6 @@
+.pio/
+.vscode/
+.remember/
+__pycache__/
+*.obj
+*.exe

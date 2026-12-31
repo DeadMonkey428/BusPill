@@ -49,6 +49,8 @@ The ADC reads PA0 and PA1 in mV, assuming a 3.3 V supply. SPI is mode 0, MSB fir
 
 `enclosure/`: print-ready STLs (no supports) and the SolidCraft source. Hook the lid in at the USB end, fold it down,
 then two M2.5x10 screws from below. Fits boards of 22.9 x 53.3 mm with pins up and the SWD header lying flat.
+The pins stick out 1-2 mm so you can see where to plug in. Wide slots take Dupont plugs (PA9 to 3V3, PA0/PA1);
+the narrow ones only let the unused pins through.
 
 Stickers: `Aufkleber-A4.pdf` (print at 100 %, check the 100 mm line) and `Aufkleber-BusPill.svg`, both made by
 `python aufkleber.py .` (needs matplotlib).

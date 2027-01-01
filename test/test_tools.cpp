@@ -14,7 +14,8 @@ static uint8_t regs[256];
 static bool devSda = true, active, reading, addressed, ackPhase, masterAck;
 static int bits; static uint8_t shift, ptr; static int byteNo;
 static bool lastScl = true, lastSda = true;
-// SPI flash: 9F = JEDEC id, 03 aa aa aa = read (data = low address byte)
+// SPI flash: 9F = JEDEC id, 03 aa aa aa = read (data = low address byte), 06 05 02 = write enable, status, program
+static bool writeEnabled, writeLocked; static int busyReads; static std::string programmed; static uint32_t programmedAt;
 static bool lastSck, miso; static int sbits; static uint8_t srx, sout; static int sbyte; static uint8_t scmd; static uint32_t saddr;
 
 static bool wire(int p) {
@@ -51,6 +52,10 @@ static void i2cEdge() {
   lastScl = c; lastSda = sdaWire();
 }
 static void spiEdge(int pin) {
+  if (pin == PA15 && level[PA15]) {
+    if (scmd == 6 && sbyte == 1) writeEnabled = !writeLocked;
+    if (scmd == 2 && sbyte > 4) { writeEnabled = false; busyReads = 3; }
+  }
   if (pin == PA15) { sbits = sbyte = 0; saddr = 0; sout = 0; }
   if (level[PA15] || pin == PA15) { lastSck = level[PB3]; miso = sout >> 7; return; }
   bool c = level[PB3];
@@ -63,8 +68,9 @@ static void spiEdge(int pin) {
       static const uint8_t id[] = {0xEF, 0x40, 0x16};
       sbits = 0;
       if (sbyte == 0) scmd = srx; else if (sbyte < 4) saddr = saddr << 8 | srx;
+      else if (scmd == 2 && writeEnabled) { programmedAt = saddr; programmed += (char)srx; }
       sbyte++;
-      sout = scmd == 0x9F ? (sbyte <= 3 ? id[sbyte - 1] : 0) : sbyte >= 4 ? (uint8_t)(saddr + sbyte - 4) : 0;
+      sout = scmd == 5 ? (writeEnabled ? 2 : 0) | (busyReads ? busyReads--, 1 : 0) : scmd == 0x9F ? (sbyte <= 3 ? id[sbyte - 1] : 0) : sbyte >= 4 ? (uint8_t)(saddr + sbyte - 4) : 0;
     }
     miso = sout >> 7;
   }
@@ -130,6 +136,17 @@ void pinMode(int p, int m) { pinm[p] = m; changed(p == PA15 || p == PB3 ? -1 : p
 void digitalWrite(int p, int v) { if (level[p] == v) return; level[p] = v; changed(p); }
 int digitalRead(int p) { return p == PB6 ? sclWire() : p == PB7 ? sdaWire() : p == PB4 ? miso : p == PB9 ? owWire() : level[p]; }
 
+static uint8_t spiByte(uint8_t out) {
+  uint8_t in = 0;
+  for (int i = 7; i >= 0; i--) {
+    digitalWrite(MOSI_PIN, out >> i & 1);
+    digitalWrite(SCK_PIN, HIGH);
+    in = in << 1 | (digitalRead(MISO_PIN) ? 1 : 0);
+    digitalWrite(SCK_PIN, LOW);
+  }
+  return in;
+}
+
 // UART target: answers "AT" with "OK"
 static std::string uartIn, uartOut; static uint32_t uartRate;
 static void uartBegin(uint32_t baud) { uartRate = baud; uartIn.clear(); }
@@ -137,6 +154,8 @@ static void uartEnd() { uartRate = 0; }
 static void uartPut(uint8_t b) { uartOut += (char)b; if (uartOut == "AT") uartIn = "OK"; }
 static int uartGet() { if (uartIn.empty()) return -1; int b = (uint8_t)uartIn[0]; uartIn.erase(0, 1); return b; }
 static uint32_t adcMillivolts(int c) { return c ? 0 : 3300; }
+static uint32_t edges[3];  // what measure() returns, 0 = no signal
+static bool measure(uint32_t *n, uint32_t *t, uint32_t *h) { *n = edges[0]; *t = edges[1]; *h = edges[2]; return edges[0]; }
 
 static void owLine(bool high, bool) { drainLine(OW_PIN, high); }
 static uint32_t pwmPsc, pwmPeriod, pwmHigh;
@@ -238,6 +257,7 @@ static bool released() {
 
 int main() {
   const char *H = "BusPill> ", *U = "UART> ", *I = "I2C> ", *S = "SPI> ";
+  setvbuf(stdout, nullptr, _IONBF, 0);  // show everything up to a crash
   toolsRelease();
   expect(released(), "starts with all pins off");
   check("", "", H);
@@ -307,6 +327,19 @@ int main() {
   check("dump 0 0", "dump <address> <count>\r\n", S);
   check("dump 0x1000000 1", "dump <address> <count>\r\n", S);
 
+  check("prog 0x0123F0 00fF7e80", "", S);
+  expect(programmedAt == 0x123F0 && programmed == std::string("\0\xFF\x7E\x80", 4) && !busyReads && level[PA15], "  written, waited until it was done");
+  check("prog 0xC0 " + std::string(128, '5'), "", S);
+  expect(programmed.size() == 68, "  64 bytes");
+  for (std::string bad : {"", "0", "0 123", "0 1g", "0 :0", "0 12 34", "0x1000000 11", "0xFF 1122"}) check("prog " + bad, "prog <address>...", S);
+  check("prog 0 " + std::string(130, '5'), "prog <address>...", S);
+  expect(programmed.size() == 68, "  nothing written");
+  writeLocked = true;
+  check("prog 0 11", "error: flash refuses to write\r\n", S);
+  writeLocked = false; busyReads = 1 << 30;
+  check("prog 0 11", "error: flash refuses to write\r\n", S);
+  busyReads = 0;
+
   check("m 2", "BusPill " VERSION ", mode UART...", U);
   expect(uartRate == 115200, "  115200");
   check("baud 9600", "", U);
@@ -314,6 +347,16 @@ int main() {
   check("baud 300", "baud 1200...", U);
   check("[\"AT\"]", "TX 0x41 0x54  RX 0x4F'O' 0x4B'K'\r\n", U);
   check("r", "timeout\r\n", U);
+
+  check("f", "PA10 no signal\r\n", U);
+  edges[0] = 10; edges[1] = 480000; edges[2] = 12000;
+  check("f", "PA10 1000.000 Hz  high 25.0 %\r\n", U);
+  edges[2] += 3 * 48000;  // three periods too long
+  check("f", "PA10 1000.000 Hz  high 25.0 %\r\n", U);
+  edges[0] = 480000; edges[1] = 2880000; edges[2] = 3 + 6 * 8;
+  check("f", "PA10 8000000.000 Hz  high 50.0 %\r\n", U);
+  edges[0] = 1; edges[1] = 95000000; edges[2] = 9500000;
+  check("f", "PA10 0.505 Hz  high 10.0 %\r\n", U);
 
   check("G", "G <1 to...", U);
   for (const char *bad : {"G 0", "G 8000001", "G 1000 0", "G 1000 100", "G 1000 50 1", "G x"}) check(bad, "G <1 to...", U);

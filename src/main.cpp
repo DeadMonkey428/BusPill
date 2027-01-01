@@ -6,6 +6,7 @@
 static const uint32_t MIN_BAUD = 1200;
 
 static const int SWD_WAIT = 2;  // loops per half clock; raise it for long wires
+static const int SPI_WAIT = 4;  // the same for SPI
 
 // Core bug: with the USB receive queue full, the core re-arms the endpoint with a
 // null buffer, and the next packet crashes the chip. Doing nothing leaves the endpoint
@@ -100,6 +101,22 @@ static void uartPut(uint8_t b) {
   txStart(1);
 }
 
+// 48 MHz from the crystal, which frequencies are measured against; from the less exact internal clock if it does not start.
+// On registers: the HAL needs more than 1K for it.
+extern "C" void SystemClock_Config(void) {
+  RCC->CR |= RCC_CR_HSEON;
+  for (uint32_t t = millis(); !(RCC->CR & RCC_CR_HSERDY) && millis() - t < 100;) {}
+  bool crystal = RCC->CR & RCC_CR_HSERDY;
+  FLASH->ACR = FLASH_ACR_PRFTBE | FLASH_LATENCY_1;
+  RCC->CFGR = (crystal ? RCC_CFGR_PLLSRC | RCC_CFGR_PLLMULL6 : RCC_CFGR_PLLMULL12) | RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_USBPRE;
+  RCC->CR |= RCC_CR_PLLON;
+  while (!(RCC->CR & RCC_CR_PLLRDY)) {}
+  RCC->CFGR |= RCC_CFGR_SW_PLL;
+  while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL) {}
+  SystemCoreClock = 48000000;
+  HAL_InitTick(TICK_INT_PRIORITY);
+}
+
 static uint32_t adcMillivolts(int channel) {  // ponytail: assumes VDDA = 3300 mV, use VREFINT if accuracy matters
   __HAL_RCC_ADC1_CLK_ENABLE();
   MODIFY_REG(RCC->CFGR, RCC_CFGR_ADCPRE, RCC_CFGR_ADCPRE_DIV6);
@@ -145,6 +162,18 @@ static void owLine(bool high, bool pullup) {
   GPIOB->BSRR = high ? 1u << 9 : 1u << 25;
   // input with pull-up (8) or open drain output (7)
   GPIOB->CRH = (GPIOB->CRH & ~0xF0u) | (high && pullup ? 0x80u : 0x70u);
+}
+static uint8_t spiByte(uint8_t out) {  // SCK PB3, MISO PB4, MOSI PB5; digitalWrite() is too slow for whole flash chips
+  uint32_t v = out;
+  for (int i = 0; i < 8; i++) {
+    GPIOB->BSRR = 1u << 19 | (v & 0x80 ? 1u << 5 : 1u << 21);
+    for (int k = 0; k < SPI_WAIT; k++) __NOP();
+    GPIOB->BSRR = 1u << 3;
+    for (int k = 0; k < SPI_WAIT; k++) __NOP();
+    v = v << 1 | (GPIOB->IDR >> 4 & 1);
+  }
+  GPIOB->BSRR = 1u << 19;
+  return v;
 }
 // SWD: both sides change the line while the clock is low or falling and read it before it rises.
 static void swdClock() {
@@ -195,6 +224,70 @@ static void pwmStop() {
   if (!(TIM2->CR1 & TIM_CR1_CEN)) return;
   pinMode(PA0, INPUT);
   TIM2->CR1 = 0;
+}
+
+// Timer 1 notes the time of every rising edge at PA10 (channel 3) and falling edge (channel 4). DMA channel 6
+// copies the rising ones, so its counter tells how many there were. The timer has 16 bits only: the CPU's cycle
+// counter runs at the same speed and supplies the rest.
+static volatile uint16_t riseAt;
+struct Edge { uint32_t left, cycles; uint16_t stamp; };
+static uint32_t between(const Edge &a, uint32_t cycles, uint16_t stamp) {
+  uint32_t rough = cycles - a.cycles;  // right within half a turn of the timer
+  return rough + (int16_t)((uint16_t)(stamp - a.stamp) - (uint16_t)rough);
+}
+static bool nextRise(Edge &e) {
+  uint32_t was = DMA1_Channel6->CNDTR;
+  for (uint32_t t = millis(); DMA1_Channel6->CNDTR == was;) if (millis() - t > 2000 || stopped()) return false;
+  for (int i = 0; i < 4; i++) {  // again if an edge came in between; if they are that fast, one more does not matter
+    e.left = DMA1_Channel6->CNDTR;
+    e.cycles = DWT->CYCCNT;
+    e.stamp = riseAt;
+    if (e.left == DMA1_Channel6->CNDTR) break;
+  }
+  return true;
+}
+static bool measure(uint32_t *periods, uint32_t *ticks, uint32_t *high) {
+  static const uint32_t ALL = 65535, GATE = SystemCoreClock / 100;
+  __HAL_RCC_TIM1_CLK_ENABLE();
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  if (mode != UART) pinMode(PA10, INPUT_PULLUP);  // fans and the like only pull low
+  bool ok;
+  for (uint32_t each = 1;; each = 8) {  // above 1 MHz only every 8th edge
+    DMA1_Channel6->CCR = 0;
+    DMA1_Channel6->CPAR = (uint32_t)&TIM1->CCR3;
+    DMA1_Channel6->CMAR = (uint32_t)&riseAt;
+    DMA1_Channel6->CNDTR = ALL;
+    DMA1_Channel6->CCR = DMA_CCR_PL | DMA_CCR_PSIZE_0 | DMA_CCR_MSIZE_0 | DMA_CCR_CIRC | DMA_CCR_EN;
+    TIM1->CR1 = 0;
+    TIM1->CCER = 0;
+    TIM1->PSC = 0;
+    TIM1->ARR = 0xFFFF;
+    TIM1->CCMR2 = TIM_CCMR2_CC3S_0 | TIM_CCMR2_CC4S_1 | (each > 1 ? TIM_CCMR2_IC3PSC : 0);
+    TIM1->DIER = TIM_DIER_CC3DE;
+    TIM1->EGR = TIM_EGR_UG;
+    TIM1->CCER = TIM_CCER_CC3E | TIM_CCER_CC4E | TIM_CCER_CC4P;
+    TIM1->CR1 = TIM_CR1_CEN;
+    Edge first, last;
+    ok = nextRise(first);
+    while (ok && DWT->CYCCNT - first.cycles < GATE) {}
+    ok = ok && nextRise(last);
+    if (!ok) break;
+    uint32_t n = (first.left + ALL - last.left) % ALL;
+    if (each == 1 && n > 10000) continue;
+    *periods = n * each;
+    *ticks = between(first, last.cycles, last.stamp);
+    TIM1->SR = ~TIM_SR_CC4IF;
+    uint32_t t = millis();
+    while (!(TIM1->SR & TIM_SR_CC4IF) && ok) ok = millis() - t < 2000;
+    uint32_t now = DWT->CYCCNT;
+    *high = between(last, now, TIM1->CCR4);
+    break;
+  }
+  TIM1->CR1 = 0;
+  DMA1_Channel6->CCR = 0;
+  if (mode != UART) pinMode(PA10, INPUT);
+  return ok;
 }
 
 static uint32_t lineConfig() {

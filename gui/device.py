@@ -216,6 +216,8 @@ class Device:
             self.pins.pop("PA0", None)
         elif line == "g":
             self.generator = None
+        elif line == "f":
+            self.pins.pop("PA10", None)
         pin = re.fullmatch(r"([aA@])\s+[pP]([abAB]\d+)", line)
         if pin and text in "01" and text:
             name = "P" + pin.group(2).upper()
@@ -228,6 +230,10 @@ class Device:
             self.typed_baud = int(baud.group(1))
         if line in ("p", "P") and self.mode in self.weak:
             self.weak[self.mode] = line == "P"
+
+    def needs(self, *firmware):
+        if self.version and tuple(map(int, self.version.split(".")[:2])) < firmware:
+            raise BusPillError("needs_firmware", ".".join(map(str, firmware)) + ".0")
 
     def checked(self, line, **kw):
         """Like command(), but an error message of the device becomes an exception."""
@@ -258,7 +264,7 @@ class Device:
         """Ctrl+C for a running command, from another thread."""
         if self.job:
             self.job["cancel"] = True
-        if self._busy and self._port:
+        if self._busy and self._port and not (self.job and self.job.get("whole")):
             try:
                 self._port.write(b"\x03")
             except serial.SerialException:
@@ -283,6 +289,15 @@ class Device:
         if not found:
             raise BusPillError("device", text)
         return [found.group(1) and int(found.group(1)), int(found.group(2))]
+
+    def measure(self, log=True):
+        """[Hz, share of the time it is high in %] of the signal at PA10, None = no signal"""
+        self.needs(2, 4)
+        text = self.checked("f", log=log)
+        found = re.search(r"([\d.]+) Hz  high ([\d.]+) %", text)
+        if not found and "no signal" not in text:
+            raise BusPillError("device", text)
+        return [float(x) for x in found.groups()] if found else None
 
     def pin(self, op, name):
         with self._lock:
@@ -375,24 +390,6 @@ class Device:
         if len(data) != count:
             raise BusPillError("stopped" if "stopped" in text else "incomplete")
         return data
-
-    def save_flash(self, address, count, path):
-        """Reads the flash into a file, in the background. Progress is in self.job."""
-        if self.job:
-            raise BusPillError("busy")
-        if not (0 <= address and 0 < count and address + count <= 0x1000000):
-            raise BusPillError("range")
-        self.ensure("SPI")
-
-        def work(job):
-            with open(path, "wb") as f:
-                while job["done"] < count:
-                    if job["cancel"]:
-                        raise BusPillError("stopped")
-                    n = min(4096, count - job["done"])
-                    f.write(self.spi_read(address + job["done"], n, job=True))
-                    job["done"] += n
-        self.start_job("spi_read", count, work, path=path)
 
     def start_job(self, kind, total, work, **about):
         """Runs work(job) in the background. Progress is in self.job, the end in self.job_result."""

@@ -4,7 +4,7 @@
 #include <Arduino.h>
 #include <string.h>
 
-#define VERSION "2.3.0"
+#define VERSION "2.4.0"
 
 static const uint8_t SCL_PIN = PB6, SDA_PIN = PB7;
 static const uint8_t CS_PIN = PA15, SCK_PIN = PB3, MISO_PIN = PB4, MOSI_PIN = PB5;
@@ -22,6 +22,9 @@ static void pwmStart(uint32_t prescaler, uint32_t period, uint32_t high);  // PA
 static void waveStart(uint32_t prescaler, uint32_t period, const uint8_t *table, uint32_t steps);
 static void pwmStop();  // also releases the pin
 static void owLine(bool high, bool pullup);  // PB9, open drain; pinMode() is too slow for 1-Wire
+// Signal at PA10: clock ticks that so many whole periods took, and ticks from a rising to a later falling edge.
+static bool measure(uint32_t *periods, uint32_t *ticks, uint32_t *high);  // false = no edges
+static uint8_t spiByte(uint8_t out);  // mode 0, highest bit first
 static void swdDrive(bool on);  // SWDIO: output or input
 static void swdOut(uint32_t v, int bits);  // lowest bit first, with one clock each
 static uint32_t swdIn(int bits);
@@ -101,18 +104,6 @@ static bool i2cReady() {
   i2cPins();
   put("error: bus low, pull-ups missing? (P = weak internal ones)");
   return false;
-}
-
-// --- SPI master, mode 0, MSB first ---
-static uint8_t spiByte(uint8_t out) {
-  uint8_t in = 0;
-  for (int i = 7; i >= 0; i--) {
-    digitalWrite(MOSI_PIN, out >> i & 1);
-    digitalWrite(SCK_PIN, HIGH);
-    in = in << 1 | (digitalRead(MISO_PIN) ? 1 : 0);
-    digitalWrite(SCK_PIN, LOW);
-  }
-  return in;
 }
 
 // --- 1-Wire master, standard speed. Interrupts are off where microseconds count. ---
@@ -408,7 +399,8 @@ static void cmdHelp() {
       "i  info and pins     v  volts at PA0 PA1\r\n"
       "a PB8 / A PB8 / @ PB8  pin low / high / read\r\n"
       "G <Hz> [duty %]  square wave on PA0   g  off\r\n"
-      "G <Hz> sine | tri | saw  same pin, needs a filter: 1k and 33 nF\r\n");
+      "G <Hz> sine | tri | saw  same pin, needs a filter: 1k and 33 nF\r\n"
+      "f  measure frequency and duty at PA10\r\n");
   if (mode == HIZ) return;
   if (mode == SWD_BUS) return put("id  connect     read <address> <words>\r\nwrite | half <address> <word> ...  32 or 2 x 16 bit\r\n");
   put("[ ]  start, stop     r:5  read 5\r\n"
@@ -417,7 +409,7 @@ static void cmdHelp() {
   put(mode == UART ? "baud <rate>   bridge  (Ctrl+X ends it)\r\n"
     : mode == I2C  ? "scan     p / P  weak pull-ups off / on\r\n"
     : mode == ONEWIRE ? "scan     temp  DS18B20     p / P  weak pull-up off / on\r\n"
-                   : "{  start, also show bytes read while writing\r\nflash  ID     dump <address> <count>\r\n");
+                   : "{  start, also show bytes read while writing\r\nflash  ID     dump <address> <count>\r\nprog <address> <hex digits>  write into erased flash\r\n");
 }
 
 static void cmdScan() {
@@ -553,21 +545,71 @@ static void cmdFlash() {
   newline();
 }
 
+static void spiAddress(uint32_t address) { for (int i = 16; i >= 0; i -= 8) spiByte(address >> i); }
+
+static char *digits(char *p, uint8_t b) {
+  for (int i = 4; i >= 0; i -= 4) { uint8_t d = b >> i & 15; *p++ = d < 10 ? '0' + d : 'A' - 10 + d; }
+  return p;
+}
 static void cmdDump(uint32_t address, uint32_t count) {
   spiCommand(0x03);
-  for (int i = 16; i >= 0; i -= 8) spiByte(address >> i);
-  for (uint32_t i = 0; i < count; i++) {
-    if (!(i & 15)) {
-      if (i) newline();
-      if (stopped()) { put("stopped"); break; }
-      for (int k = 16; k >= 0; k -= 8) putDigits((address + i) >> k);
-      put(":");
-    }
-    put(" ");
-    if (!putDigits(spiByte(0xFF))) break;
+  spiAddress(address);
+  while (count) {
+    if (stopped()) { put("stopped\r\n"); break; }
+    char row[7 + 16 * 3 + 2], *p = row;  // sent in one go, which is much faster
+    for (int k = 16; k >= 0; k -= 8) p = digits(p, address >> k);
+    *p++ = ':';
+    for (int i = 0; i < 16 && count; i++, address++, count--) { *p++ = ' '; p = digits(p, spiByte(0xFF)); }
+    *p++ = '\r';
+    *p++ = '\n';
+    size_t n = p - row;
+    if (Serial.write((const uint8_t *)row, n) != n) break;
   }
   digitalWrite(CS_PIN, HIGH);
-  newline();
+}
+
+// Writes into erased flash. The bytes must not cross a 256 byte page, the chip would wrap around.
+static void cmdProgram(const char *s) {
+  uint32_t address;
+  uint8_t data[64];
+  size_t n = 0;
+  bool good = argument(s, 0xFFFFFF, &address);
+  while (*s == ' ') s++;
+  for (uint8_t half = 0; good && *s; s++, half ^= 1) {
+    char c = *s | 32;
+    uint8_t d = c >= 'a' ? c - 'a' + 10 : c <= '9' ? c - '0' : 99;
+    good = d < 16 && n < sizeof data && (half || s[1]);
+    if (!good) break;
+    if (half) data[n++] |= d; else data[n] = d << 4;
+  }
+  if (!good || !n || (address & 255) + n > 256) return put("prog <address> <hex digits>  up to 64 bytes within a 256 byte page\r\n");
+  spiCommand(0x06);  // write enable
+  spiCommand(0x05);
+  uint8_t state = spiByte(0xFF);
+  if (!(state & 2) || state & 1) { digitalWrite(CS_PIN, HIGH); return put("error: flash refuses to write\r\n"); }
+  spiCommand(0x02);
+  spiAddress(address);
+  for (size_t i = 0; i < n; i++) spiByte(data[i]);
+  spiCommand(0x05);
+  for (uint32_t t = millis(); (state = spiByte(0xFF)) & 1 && millis() - t < 50;) {}
+  digitalWrite(CS_PIN, HIGH);
+  if (state & 1) put("error: flash stays busy\r\n");
+}
+
+static void cmdMeasure() {
+  uint32_t n, ticks, high;
+  put("PA10 ");
+  if (!measure(&n, &ticks, &high)) return put("no signal\r\n");
+  uint64_t milli = (uint64_t)n * SystemCoreClock * 1000 / ticks;
+  uint32_t duty = (uint64_t)high * n % ticks * 1000 / ticks;  // high may be some whole periods too long
+  Serial.print((uint32_t)(milli / 1000));
+  char rest[] = {'.', (char)('0' + milli % 1000 / 100), (char)('0' + milli % 100 / 10), (char)('0' + milli % 10), 0};
+  put(rest);
+  put(" Hz  high ");
+  Serial.print(duty / 10);
+  put(".");
+  Serial.print(duty % 10);
+  put(" %\r\n");
 }
 
 // --- SWD: words in the memory of an ARM Cortex-M; what they mean is up to the PC ---
@@ -741,6 +783,7 @@ static void runCommand(const char *s) {
     }
     return newline();
   }
+  if ((a = word(s, "f")) && atEnd(a)) return cmdMeasure();
   if ((a = word(s, "G"))) return cmdGenerator(a);
   if ((a = word(s, "g")) && atEnd(a)) { pwmStop(); pwmTicks = 0; return; }
   if (mode == UART) {
@@ -768,6 +811,7 @@ static void runCommand(const char *s) {
         return put("dump <address> <count>\r\n");
       return cmdDump(x, y);
     }
+    if ((a = word(s, "prog"))) return cmdProgram(a);
   }
   if (mode == SWD_BUS) {
     if ((a = word(s, "id")) && atEnd(a)) return cmdSwdId();

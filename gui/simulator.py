@@ -1,4 +1,4 @@
-"""A pretend BusPill with an OLED, a flash chip and two DS18B20: for the tests and for  buspill.py --demo."""
+"""A pretend BusPill with an OLED, an EEPROM 24C32, a flash chip and two DS18B20: for the tests and for  buspill.py --demo."""
 import math
 import re
 import struct
@@ -12,7 +12,7 @@ FLASH = bytes((i * 7 + (i >> 8)) & 255 for i in range(65536))
 BME = {0xD0: 0x60, 0xA1: 75, **{0xE1 + i: b for i, b in enumerate((0x6A, 1, 0, 0x13, 0x29, 3, 30))},
        **{0x88 + i: b for i, b in enumerate(struct.pack("<HhhH8h", 27504, 26435, -1000, 36477, -10685, 3024, 2855, 140, -7, 15500, -14600, 6000))},
        **{0xF7 + i: b for i, b in enumerate((0x65, 0x5A, 0xC0, 0x7E, 0xED, 0x00, 0x73, 0x00))}}
-I2C = (0x20, 0x3C, 0x40, 0x48, 0x68, 0x76)
+I2C = (0x20, 0x3C, 0x40, 0x48, 0x50, 0x68, 0x76)
 ROMS = ((0x28, 0xFF, 1, 2, 3, 4, 5, 0x62), (0x28, 0xFE, 1, 2, 3, 4, 5, 0x55), (0x3A, 1, 2, 3, 4, 5, 6, 0xA1), (0x2D, 1, 2, 3, 4, 5, 6, 0x9F))
 
 
@@ -106,13 +106,15 @@ class FakePort:
     unplugged = False
 
     def __init__(self, name=""):
-        self.out, self.line = bytearray(b"\r\nBusPill 2.3.0  m = mode, ? = help\r\nBusPill> "), b""
+        self.out, self.line = bytearray(b"\r\nBusPill 2.4.0  m = mode, ? = help\r\nBusPill> "), b""
         self.mode, self.gen, self.bridge, self.weak = "hiz", "", False, False
         self.rate, self.parity, self.stopbits, self.gps = 300, "N", 1, 0
         self.registers = [215, 482, 0xFF38, 1, 0x41BC, 0, 0, 0] + [0] * 92
         self.written, self.port_bits, self.set_time = {}, 0xFF, None
         self.scratch, self.latch = {rom[1]: 0x7F for rom in ROMS}, 3
         self.chip = Chip()
+        self.flash, self.enabled, self.locked, self.worn = bytearray(FLASH), False, 0, None  # worn: address that cannot be written
+        self.eeprom, self.ee_page, self.ee_width, self.ee_at, self.ee_busy, self.ee_writes = bytearray(b"\xff" * 4096), 32, 2, 0, 0, 0
         self.sent, self.display, self.start = [], {}, time.monotonic()
 
     def check(self):
@@ -128,7 +130,7 @@ class FakePort:
         self.check()
         if self.bridge and rate < 1200:
             self.mode, self.gen, self.weak = "hiz", "", False
-            self.out += b"\r\nBusPill 2.3.0  m = mode, ? = help\r\nBusPill> "
+            self.out += b"\r\nBusPill 2.4.0  m = mode, ? = help\r\nBusPill> "
         self.rate, self.bridge = rate, rate >= 1200
         self.gps = time.monotonic() if rate == 9600 else 0  # a GPS module, until something is sent
 
@@ -204,7 +206,7 @@ class FakePort:
             name = "HiZ: all pins off" if rest == "hiz" else MODES[rest]
             pins = {"hiz": "", "uart": "TX PA9  RX PA10  115200 baud 8N1\n", "i2c": "SCL PB6  SDA PB7  weak pull-ups off\n",
                     "spi": "CS PA15  SCK PB3  MISO PB4  MOSI PB5  mode 0\n", "1wire": "Data PB9  weak pull-up off\n", "swd": "SWCLK PB3  SWDIO PB4  reset with a PB8, @ PB8\n"}[rest]
-            return f"BusPill 2.3.0, mode {name}\n{pins}PA0 PA1  volts, 3.3 V max   PA0  generator off\n"
+            return f"BusPill 2.4.0, mode {name}\n{pins}PA0 PA1  volts, 3.3 V max   PA0  generator off\n"
         if word == "v":
             a0 = "generator" if self.gen else f"{1650 + 900 * math.sin(t):.0f} mV"
             return f"PA0 {a0}  PA1 {820 + 60 * math.sin(t * 3):.0f} mV\n"
@@ -213,6 +215,10 @@ class FakePort:
             self.gen = s
             return f"{int(hz)}.00 Hz{' ' + shape if shape.isalpha() else ''} on PA0\n"
         if word == "g": self.gen = ""; return ""
+        if word == "f":  # as if PA0 and PA10 were connected
+            if not self.gen: return "PA10 no signal\n"
+            hz, _, duty = self.gen[2:].partition(" ")
+            return f"PA10 {int(hz)}.000 Hz  high {int(duty) if duty.isdigit() else 50}.0 %\n"
         if word in "aA" and self.mode == "hiz": return "pins are off in HiZ, choose a mode with m\n"
         if word in ("a", "A", "@"): return "1\n" if word == "A" else "0\n"
         if self.mode == "swd": return self.chip.run(word, rest)
@@ -227,14 +233,39 @@ class FakePort:
                                        f"{row(ROMS[2])}\n{row(ROMS[3])}\n")
         if self.mode == "spi":
             if word == "flash": return "ID 0xEF 0x40 0x10  64 KB\n"
+            if word == "prog":
+                at, data = int(rest.split()[0], 0), bytes.fromhex(rest.split()[1])
+                assert len(data) <= 64 and (at & 255) + len(data) <= 256
+                if self.locked: return "error: flash refuses to write\n"
+                for i, b in enumerate(data):
+                    if at + i != self.worn: self.flash[at + i] &= b
+                return ""
             if word == "dump":
                 at, n = map(int, rest.split())
-                rows = [f"{at + i:06X}: " + " ".join(f"{FLASH[(at + k) % len(FLASH)]:02X}" for k in range(i, min(i + 16, n))) for i in range(0, n, 16)]
+                rows = [f"{at + i:06X}: " + " ".join(f"{self.flash[(at + k) % len(FLASH)]:02X}" for k in range(i, min(i + 16, n))) for i in range(0, n, 16)]
                 return "\n".join(rows) + "\n"
         if s and s[0] in "[{]0r\"" and self.mode != "hiz": return self.bus(s)
         return f"error at: {s}  (? = help)\n"
 
+    def spi_end(self, w):
+        if w == [6]: self.enabled = not self.locked
+        if w[0] in (0x20, 0xD8) and self.enabled:
+            n, at = {0x20: 4096, 0xD8: 65536}[w[0]], w[1] << 16 | w[2] << 8 | w[3]
+            assert at % n == 0
+            self.flash[at:at + n], self.enabled = b"\xff" * n, False
+
+    def is_eeprom(self, address): return 0x50 <= address < 0x50 + max(1, len(self.eeprom) >> 8 * self.ee_width)
+
+    def ee_end(self, w):
+        k = self.ee_width
+        if w[0] & 1 or len(w) <= k or self.ee_busy: self.ee_busy = max(0, self.ee_busy - 1); return
+        self.ee_at = ((w[0] >> 1 & 7) << 8 * k if k == 1 else 0) | int.from_bytes(bytes(w[1:1 + k]), "big")
+        page = self.ee_at & -self.ee_page
+        for i, b in enumerate(w[1 + k:]): self.eeprom[page | (self.ee_at + i) % self.ee_page] = b  # wraps around like the real one
+        if len(w) > 1 + k: self.ee_busy, self.ee_writes = 2, self.ee_writes + 1
+
     def i2c_read(self, address, n):
+        if self.is_eeprom(address): return self.eeprom[self.ee_at:self.ee_at + n]
         w, t = self.written.get(address, [0]), time.monotonic() - self.start
         if address == 0x20: return [self.port_bits] * n
         if address == 0x40: return list(struct.pack(">h", {1: 1234, 2: 3000 << 3}.get(w[0], 0)))  # 12 V, 123.4 mA
@@ -260,13 +291,15 @@ class FakePort:
         if command[0] == 0xF0: return [i & 255 for i in range(n)]
         return [255] * n
 
-    config = None
+    config, words = None, []
 
     def bus(self, s):
         """Like the firmware: runs the tokens, shows what was sent and received."""
-        out, label, i2c = "", "", self.mode == "i2c"
+        out, label, i2c, self.words = "", "", self.mode == "i2c", self.words if s[0] not in "[{" else []
         for token in s.split():
             count = re.fullmatch(r"r:(\d+)", token)
+            if self.mode == "spi" and token == "]" and self.words: self.spi_end(self.words)
+            if i2c and token in "[]" and self.words and self.is_eeprom(self.words[0] >> 1): self.ee_end(self.words)
             if token in "[{":
                 out += ("\n" if out else "") + ("START" if i2c else "RESET ok" if self.mode == "1wire" else "CS low")
                 label, self.words = "", []
@@ -274,7 +307,7 @@ class FakePort:
                 out += ("\n" if out else "") + ("STOP" if i2c else "CS high") if self.mode != "1wire" else ""
             elif count:
                 n = int(count[1])
-                data = self.i2c_read(self.words[0] >> 1, n) if i2c else self.ow_read(self.words, n) if self.mode == "1wire" else range(n)
+                data = self.i2c_read(self.words[0] >> 1, n) if i2c else self.ow_read(self.words, n) if self.mode == "1wire" else [self.locked | self.enabled << 1] if self.words == [5] else range(n)
                 out += "  RX" + "".join(f" 0x{b & 255:02X}" + (" ACK" if i2c else "") for b in data)
                 label = "RX"
             else:
@@ -288,5 +321,5 @@ class FakePort:
                     if address == 0x48 and len(self.words) == 4: self.config = self.words[1:]
                     if address == 0x68 and len(self.words) == 9: self.set_time = self.words[2:]
                 if self.mode == "1wire" and len(self.words) == 13 and self.words[9] == 0x4E: self.scratch[self.words[2]] = self.words[12]
-                out += " " + token + ("" if not i2c else " ACK" if address in I2C else " NACK")
+                out += " " + token + ("" if not i2c else " NACK" if self.ee_busy and self.is_eeprom(address) else " ACK" if address in I2C or self.is_eeprom(address) else " NACK")
         return out.lstrip() + "\n"

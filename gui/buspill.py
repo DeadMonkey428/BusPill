@@ -17,6 +17,7 @@ if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("
 
 import webview
 
+import memory
 import modbus
 import sensors
 import swd
@@ -107,13 +108,54 @@ class Api:  # pywebview offers the public methods to the page
     @answer
     def spi_read(self, address, count): return list(self._d.spi_read(int(address), int(count)))
 
+    def _ask(self, kind, **options):  # a file dialog; None = cancelled
+        path = self._window.create_file_dialog(kind, **options)
+        return path if isinstance(path, str) or not path else path[0]
+
+    def _chip(self, kind, address):  # an I2C EEPROM, or the SPI flash if kind is empty
+        return lambda job=None: memory.Eeprom(self._d, int(address), kind, job) if kind else memory.Flash(self._d, job)
+
     @answer
-    def spi_save(self, address, count):
-        path = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename="flash.bin")
-        if not path:
-            return False
-        self._d.save_flash(int(address), int(count), path if isinstance(path, str) else path[0])
-        return True
+    def mem_choose(self):
+        path = self._ask(webview.FileDialog.OPEN, file_types=("Binary (*.bin;*.rom;*.img)", "All files (*.*)"))
+        return memory.file_info(path) if path else None
+
+    @answer
+    def mem_save(self, kind, address, at, count):
+        at, count = int(at), int(count)
+        path = self._ask(webview.FileDialog.SAVE, save_filename=(kind or "flash") + ".bin")
+        if path:
+            memory.save(self._d, "ee" if kind else "spi", self._chip(kind, address), at, count, path)
+
+    @answer
+    def mem_write(self, kind, address, at, path): memory.write(self._d, "ee" if kind else "spi", self._chip(kind, address), int(at), path)
+
+    @answer
+    def ee_read(self, kind, address, at, count):
+        with self._d._lock:
+            chip, at, count = self._chip(kind, address)(), int(at), int(count)
+            if not 0 <= at < at + count <= chip.size:
+                raise BusPillError("range")
+            return list(chip.read(at, count))
+
+    @answer
+    def spi_erase(self):
+        with self._d._lock:
+            memory.erase_flash(self._d, min(self._d.spi_flash()[1], 1 << 24))
+
+    @answer
+    def measure(self, log): return self._d.measure(log)
+
+    @answer
+    def save_text(self, name, text):
+        path = self._ask(webview.FileDialog.SAVE, save_filename=name)
+        if path:
+            try:
+                with open(path, "w", encoding="utf-8-sig", newline="") as f:  # Excel needs the mark for °C
+                    f.write(text)
+            except OSError as e:
+                raise BusPillError("file", str(e)) from None
+        return path
 
     @answer
     def swd_info(self):
@@ -122,8 +164,8 @@ class Api:  # pywebview offers the public methods to the page
 
     @answer
     def swd_choose(self):
-        path = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=("Firmware (*.bin;*.hex;*.ihex)",))
-        return swd.file_info(path if isinstance(path, str) else path[0]) if path else None
+        path = self._ask(webview.FileDialog.OPEN, file_types=("Firmware (*.bin;*.hex;*.ihex)",))
+        return swd.file_info(path) if path else None
 
     @answer
     def swd_write(self, path): swd.write_file(self._d, path)
@@ -137,10 +179,10 @@ class Api:  # pywebview offers the public methods to the page
 
     @answer
     def swd_save(self, address, count):
-        path = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename="firmware.bin")
+        path = self._ask(webview.FileDialog.SAVE, save_filename="firmware.bin")
         if not path:
             return False
-        swd.read_file(self._d, int(address), int(count), path if isinstance(path, str) else path[0])
+        swd.read_file(self._d, int(address), int(count), path)
         return True
 
     @answer

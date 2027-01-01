@@ -10,6 +10,7 @@ import cli
 import gdbserver
 from webview.util import parse_file_type
 
+import memory
 import modbus
 import sensors
 import swd
@@ -43,7 +44,7 @@ def opener(name):
     return ports[-1]
 d = Device(lambda: list(plugged), opener)
 wait(lambda: d.status == "connected")
-assert d.version == "2.3.0" and d.mode == "HiZ"
+assert d.version == "2.4.0" and d.mode == "HiZ"
 
 # generator starts from HiZ and survives a mode change, pull-ups come back too
 assert d.generate(1000, "sine") == {"command": "G 1000 sine", "hz": 1000.0, "shape": "sine"}
@@ -52,7 +53,7 @@ assert d.mode == "HiZ"
 d.pin("A", "PB8")
 assert d.standby and d.generator  # a mode only for the pin: its bus is not shown as used
 d.set_weak("I2C", True)
-assert d.i2c_scan() == [0x20, 0x3C, 0x40, 0x48, 0x68, 0x76] and not d.standby
+assert d.i2c_scan() == [0x20, 0x3C, 0x40, 0x48, 0x50, 0x68, 0x76] and not d.standby
 assert d.spi_flash() == ([0xEF, 0x40, 0x10], 65536)
 assert d.mode == "SPI" and d.generator["shape"] == "sine" and ports[-1].gen == "G 1000 sine"
 d.i2c_scan()
@@ -72,10 +73,67 @@ assert d.spi_transfer([0x9F], 3, False) == [0, 1, 2]
 assert d.pins == {}  # the mode change released it
 assert d.spi_read(0x1FE, 20) == FLASH[0x1FE:0x1FE + 20]
 path = os.path.join(tempfile.mkdtemp(), "flash.bin")
-d.save_flash(0, 65536, path)
+def flash(job=None): return memory.Flash(d, job)
+memory.save(d, "spi", flash, 0, 65536, path)
 fails("busy", d.command, "v")
 wait(lambda: d.job is None, 20)
 assert d.job_result["done"] == 65536 and "error" not in d.job_result and open(path, "rb").read() == FLASH
+
+# writing memory chips
+def job(f, *args):
+    f(d, *args)
+    wait(lambda: d.job is None, 30)
+    return d.job_result
+port = ports[-1]
+def image(data):
+    with open(path, "wb") as f: f.write(data)
+    return path
+new = bytes((i * 13 + 3) & 255 for i in range(9000))
+assert job(memory.write, "spi", flash, 5000, image(new)) == {"kind": "spi_write", "done": 9000}
+assert port.flash == FLASH[:5000] + new + FLASH[14000:]  # the rest of the sectors is still there
+port.sent.clear()
+assert "error" not in job(memory.write, "spi", flash, 5000, path) and not any("prog" in s or "0x20" in s for s in port.sent)  # nothing to do
+assert "error" not in job(memory.write, "spi", flash, 5000, image(bytes(64))) and not any("0x20" in s for s in port.sent) and port.flash[4999:5065] == FLASH[4999:5000] + bytes(64) + new[64:65]
+port.locked = 0x1C
+assert job(memory.write, "spi", flash, 0, path)["error"] == "mem_locked" and job(memory.erase_flash, 65536)["error"] == "mem_locked"
+port.locked = 0
+assert job(memory.write, "spi", flash, 65500, path)["error"] == "mem_big"
+port.worn = 20
+assert (lambda r: (r["error"], r["detail"]))(job(memory.write, "spi", flash, 0, image(b"\x55" * 64))) == ("mem_verify", "0x14")
+port.worn = None
+memory.write(d, "spi", flash, 0, image(bytes(65536)))
+wait(lambda: d.job["done"] > 0)
+d.stop()
+wait(lambda: d.job is None)
+done = d.job_result["done"]
+assert d.job_result["error"] == "stopped" and done % 4096 == 0 and port.flash[:done] == bytes(done) and not any(port.flash[i:i + 4096] == b"\xff" * 4096 for i in range(0, 65536, 4096))
+assert "error" not in job(memory.erase_flash, 65536) and port.flash == b"\xff" * 65536
+fails("range", memory.write, d, "spi", flash, 0, image(b""))
+fails("file_read", memory.write, d, "spi", flash, 0, path + "x")
+port.flash[:] = FLASH
+for kind, (size, page, width) in memory.EEPROMS.items():
+    port.eeprom, port.ee_page, port.ee_width = bytearray(b"\xff" * size), page, width
+    def eeprom(job=None): return memory.Eeprom(d, 0x50, kind, job)
+    data = bytes((i * 7 + (i >> 8) + 1) & 255 for i in range(min(size, 3000) - 5))
+    r = job(memory.write, "ee", eeprom, 3, image(data))
+    assert "error" not in r and port.eeprom[:len(data) + 4] == b"\xff" * 3 + data + b"\xff", (kind, r)
+    assert eeprom().read(1, 20) == port.eeprom[1:21]
+port.ee_writes = 0
+assert "error" not in job(memory.write, "ee", eeprom, 3, path) and port.ee_writes == 0
+assert "error" not in job(memory.save, "ee", eeprom, 0, 3000, path) and open(path, "rb").read() == port.eeprom[:3000]
+assert job(memory.save, "ee", eeprom, 65000, 3000, path)["error"] == "range"
+assert job(memory.write, "ee", lambda job: memory.Eeprom(d, 0x30, "24c02", job), 0, path)["error"] in ("mem_big", "nack")
+port.eeprom, port.ee_page, port.ee_width = bytearray(4096), 32, 2
+
+# frequency
+d.command("g")
+assert d.measure() is None
+d.generate(1234, duty=20)
+assert d.measure() == [1234.0, 20.0]
+d.version = "2.3.0"
+fails("needs_firmware", d.measure)
+d.version = "2.4.0"
+d.command("g")
 
 temps = d.one_wire(True)
 assert len(temps) == 4 and temps[1]["celsius"] < 0 and temps[0]["id"].startswith("28 FF")
@@ -164,10 +222,6 @@ fails("other_chip", sensors.memory, d, devices[0]["id"])
 d.all_off()
 
 # SWD
-def job(f, *args):
-    f(d, *args)
-    wait(lambda: d.job is None, 30)
-    return d.job_result
 chip = ports[-1].chip
 info = swd.Swd(d).info()
 assert (info["port"], info["core"], info["name"], info["flash"]["size"]) == ("1BA01477", "Cortex-M3", "STM32F103x8/xB", 65536)
@@ -256,7 +310,7 @@ assert cli.main(["flash", out], Same()) == 0 and chip.flash[:5001] == firmware a
 assert cli.main(["flash", out + "x"], Same()) == 1 and cli.main(["flash"], Same()) == 2 and cli.main(["gdb", "x"], Same()) == 2
 
 # pywebview refuses a file filter it does not like only when the dialog opens
-filters = re.findall(r'"([^"]+)"', "".join(re.findall(r"file_types=\((.*?)\)\)", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "buspill.py"), encoding="utf-8").read())))
+filters = re.findall(r'"([^"]+)"', "".join(re.findall(r"file_types=\((.*?)\)\)\n", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "buspill.py"), encoding="utf-8").read())))
 assert filters and all(parse_file_type(f) for f in filters)
 
 chip.awake = False

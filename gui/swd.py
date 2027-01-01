@@ -24,8 +24,7 @@ KEYS = 0x45670123, 0xCDEF89AB
 class Swd:
     def __init__(self, device, job=None):
         self.device, self.job = device, job
-        if device.version and tuple(map(int, device.version.split(".")[:2])) < (2, 3):
-            raise BusPillError("needs_firmware")
+        device.needs(2, 3)
         device.ensure("SWD", job=bool(job))
 
     def line(self, text, log=False):

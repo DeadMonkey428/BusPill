@@ -121,13 +121,19 @@ static uint32_t adcMillivolts(int channel) {  // ponytail: assumes VDDA = 3300 m
   return sum * 3300 / (16 * 4095);
 }
 
+static void waveStop() {
+  __HAL_RCC_TIM3_CLK_ENABLE();
+  TIM3->CR1 = 0;
+  DMA1_Channel3->CCR = 0;
+}
 static void pwmStart(uint32_t prescaler, uint32_t period, uint32_t high) {  // TIM2 channel 1
+  waveStop();
   __HAL_RCC_TIM2_CLK_ENABLE();
   TIM2->CR1 = 0;
   TIM2->PSC = prescaler - 1;
   TIM2->ARR = period - 1;
   TIM2->CCR1 = high;
-  TIM2->CCMR1 = TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1;  // PWM mode 1
+  TIM2->CCMR1 = TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1 | TIM_CCMR1_OC1PE;  // PWM mode 1, no cut pulses
   TIM2->CCER = TIM_CCER_CC1E;
   TIM2->EGR = TIM_EGR_UG;
   TIM2->CR1 = TIM_CR1_CEN;
@@ -138,7 +144,21 @@ static void owLine(bool high, bool pullup) {
   // input with pull-up (8) or open drain output (7)
   GPIOB->CRH = (GPIOB->CRH & ~0xF0u) | (high && pullup ? 0x80u : 0x70u);
 }
+static void waveStart(uint32_t prescaler, uint32_t period, const uint8_t *table, uint32_t steps) {
+  pwmStart(1, 256, table[0]);
+  // Each overflow of TIM3 lets DMA channel 3 copy the next table entry into TIM2's pulse width.
+  DMA1_Channel3->CPAR = (uint32_t)&TIM2->CCR1;
+  DMA1_Channel3->CMAR = (uint32_t)table;
+  DMA1_Channel3->CNDTR = steps;
+  DMA1_Channel3->CCR = DMA_CCR_PSIZE_0 | DMA_CCR_MINC | DMA_CCR_CIRC | DMA_CCR_DIR | DMA_CCR_EN;
+  TIM3->PSC = prescaler - 1;
+  TIM3->ARR = period - 1;
+  TIM3->EGR = TIM_EGR_UG;
+  TIM3->DIER = TIM_DIER_UDE;
+  TIM3->CR1 = TIM_CR1_CEN;
+}
 static void pwmStop() {
+  waveStop();
   __HAL_RCC_TIM2_CLK_ENABLE();
   if (!(TIM2->CR1 & TIM_CR1_CEN)) return;
   pinMode(PA0, INPUT);

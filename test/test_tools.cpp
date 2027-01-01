@@ -1,6 +1,7 @@
 // PC test of command mode against a simulated I2C register device (0x48) and SPI flash.
 // From a Visual Studio prompt in this folder:  cl /EHsc /std:c++17 /I. test_tools.cpp && test_tools
 #include "../src/tools.h"
+#include <cmath>
 #include <cstdio>
 
 FakeSerial Serial;
@@ -140,6 +141,8 @@ static uint32_t adcMillivolts(int c) { return c ? 0 : 3300; }
 static void owLine(bool high, bool) { drainLine(OW_PIN, high); }
 static uint32_t pwmPsc, pwmPeriod, pwmHigh;
 static void pwmStart(uint32_t p, uint32_t n, uint32_t h) { pwmPsc = p; pwmPeriod = n; pwmHigh = h; }
+static uint8_t wave[128]; static uint32_t waveSteps;
+static void waveStart(uint32_t p, uint32_t n, const uint8_t *t, uint32_t steps) { pwmPsc = p; pwmPeriod = n; waveSteps = steps; memcpy(wave, t, steps); }
 static void pwmStop() { pwmPsc = 0; }
 
 static int failed;
@@ -256,6 +259,25 @@ int main() {
     if (pwmPsc > 65536 || pwmPeriod > 65536 || pwmHigh >= pwmPeriod || got - hz > tick + hz * 2e-5 || hz - got > tick + hz * 2e-5)
       expect(false, ("G " + std::to_string(hz)).c_str());
   }
+  check("G 1000 sine", "1000.00 Hz sine on PA0\r\n", U);
+  expect(waveSteps == 128 && pwmPsc * pwmPeriod == 375, "  128 steps of 375 ticks");
+  auto near = [](int got, double want) { return got >= want - 1 && got <= want + 1; };
+  for (uint32_t hz : {1u, 50u, 1464u, 1465u, 3000u, 10000u}) for (std::string shape : {"sine", "tri", "saw"}) {
+    Serial.out.clear(); Serial.in = "G " + std::to_string(hz) + " " + shape + "\r"; toolsPoll();
+    double got = 48e6 / pwmPsc / pwmPeriod / waveSteps;
+    bool ok = got > hz * 0.997 && got < hz * 1.003 && waveSteps * hz <= 187500 && waveSteps >= 16 && pwmPeriod <= 65536;
+    for (uint32_t i = 0; i < waveSteps; i++) {
+      double x = (double)i / waveSteps;
+      ok = ok && near(wave[i], shape == "sine" ? 127.5 + 127.5 * sin(2 * 3.14159265 * x)
+                              : shape == "tri" ? 255 * (x < 0.5 ? 2 * x : 2 - 2 * x) : 255.0 * i / (waveSteps - 1));
+    }
+    expect(ok, ("  " + std::to_string(hz) + " Hz " + shape).c_str());
+  }
+  check("i", "BusPill " VERSION ", mode UART...", U);
+  expect(Serial.out.find("Hz saw\r\n") != std::string::npos, "  i shows the shape");
+  check("G 1000 triangle", "1000.00 Hz tri on PA0\r\n", U);
+  for (const char *bad : {"G 10001 sine", "G 1000 foo", "G 1000 sine 50", "G 0 tri"}) check(bad, "G <1 to...", U);
+  check("G 1000", "1000.00 Hz on PA0\r\n", U);
   check("g", "", U);
   expect(pwmPsc == 0, "  off");
   check("G 50", "50.00 Hz on PA0\r\n", U);

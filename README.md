@@ -51,8 +51,14 @@ STOP
 | `i`, `?` | pins and settings, help for the current mode |
 | `v` | voltage at PA0 and PA1, assuming a 3.3 V supply |
 | `a PB8`, `A PB8`, `@ PB8` | pin low, high (3.3 V), read; not for pins the mode uses, no output in HiZ |
-| `G 1000`, `G 1000 25`, `g` | 1 kHz on PA0, the same with 25 % duty, off; 1 Hz to 8 MHz in any mode but HiZ, shows the frequency really set (the chip's internal clock can be off by about 1 %) |
+| `G 1000`, `G 1000 25`, `g` | 1 kHz square wave on PA0, the same with 25 % duty, off; 1 Hz to 8 MHz |
+| `G 1000 sine`, `tri`, `saw` | sine, triangle or sawtooth, 1 Hz to 10 kHz, see below |
 | arrow up, Ctrl+C | previous line, stop a long command |
+
+The generator works in any mode but HiZ and shows the frequency really set; the chip's internal clock can be off by about 1 %.
+Sine, triangle and sawtooth come as 187.5 kHz PWM with 8 bit resolution, 0 to 3.3 V. To get a smooth voltage, add a
+filter: 1k from PA0 to your output and 33 nF from there to GND. It starts to weaken signals above about 2 kHz; use 10 nF
+for higher frequencies. Above 1.5 kHz the curve gets coarser, down to 16 steps at 10 kHz.
 
 | Bus syntax | |
 |---|---|

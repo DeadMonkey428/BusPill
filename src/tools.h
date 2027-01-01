@@ -4,7 +4,7 @@
 #include <Arduino.h>
 #include <string.h>
 
-#define VERSION "2.0.0"
+#define VERSION "2.1.0"
 
 static const uint8_t SCL_PIN = PB6, SDA_PIN = PB7;
 static const uint8_t CS_PIN = PA15, SCK_PIN = PB3, MISO_PIN = PB4, MOSI_PIN = PB5;
@@ -17,6 +17,8 @@ static void uartPut(uint8_t b);
 static int uartGet();  // -1 = nothing received
 static uint32_t adcMillivolts(int channel);  // PA0 = 0, PA1 = 1
 static void pwmStart(uint32_t prescaler, uint32_t period, uint32_t high);  // PA0, in clock ticks
+// Fast PWM on PA0 whose pulse width steps through the table (0-255), one step per prescaler * period ticks.
+static void waveStart(uint32_t prescaler, uint32_t period, const uint8_t *table, uint32_t steps);
 static void pwmStop();  // also releases the pin
 static void owLine(bool high, bool pullup);  // PB9, open drain; pinMode() is too slow for 1-Wire
 
@@ -177,6 +179,7 @@ static bool duplex;   // SPI, opened with {
 static bool ackDue;   // I2C: a byte was read, ACK or NACK depends on what follows
 
 static uint32_t pwmTicks;  // generator period, 0 = off
+static const char *pwmShape;  // " sine" ..., empty for square
 
 static void setMode(Mode m) {
   uartEnd();
@@ -365,6 +368,7 @@ static void putRate() {  // pwmTicks in Hz with two decimals
   put(rest < 10 ? ".0" : ".");
   Serial.print(rest);
   put(" Hz");
+  put(pwmShape);
 }
 
 static void cmdInfo() {
@@ -396,7 +400,8 @@ static void cmdHelp() {
   put("m [name]  mode: hiz uart i2c spi 1wire\r\n"
       "i  info and pins     v  volts at PA0 PA1\r\n"
       "a PB8 / A PB8 / @ PB8  pin low / high / read\r\n"
-      "G <Hz> [duty %]  generator on PA0     g  off\r\n");
+      "G <Hz> [duty %]  square wave on PA0   g  off\r\n"
+      "G <Hz> sine | tri | saw  same pin, needs a filter: 1k and 33 nF\r\n");
   if (mode == HIZ) return;
   put("[ ]  start, stop     r:5  read 5\r\n"
       "0x1F 31 0b101 \"text\"  write     0x55:3  repeat\r\n"
@@ -467,21 +472,57 @@ static void cmdOneWire(bool temp) {
   } while (last >= 0 && !stopped());
 }
 
+// Splits a number of clock ticks into two 16 bit factors.
+static void split(uint32_t ticks, uint32_t *prescaler, uint32_t *period) {
+  uint32_t least = (ticks + 65535) / 65536, p = least;
+  while (p <= 2 * least && ticks % p) p++;  // prefer one that divides evenly
+  if (p > 2 * least) p = least;
+  *prescaler = p;
+  *period = (ticks + p / 2) / p;
+  if (*period > 65536) *period = 65536;
+}
+
+// Sine, triangle or sawtooth. false = s names none of them.
+static bool cmdWave(const char *s, uint32_t hz) {
+  static const uint8_t QUARTER[] = {  // 255 * sin, 0 to 90 degrees
+    0, 13, 25, 37, 50, 62, 74, 86, 98, 109, 120, 131, 142, 152, 162, 171, 180,
+    189, 197, 205, 212, 219, 225, 231, 236, 240, 244, 247, 250, 252, 254, 255, 255};
+  static const char *const SHAPES[] = {" sine", " tri", " saw"};
+  static uint8_t table[128];
+  while (*s == ' ') s++;
+  int shape = 0;
+  while (shape < 3 && strncmp(s, SHAPES[shape] + 1, 3)) shape++;  // "sin" or "triangle" are fine too
+  while (*s >= 'a' && *s <= 'z') s++;
+  if (shape == 3 || !atEnd(s)) return false;
+  uint32_t steps = 128, prescaler, period;
+  while (steps * hz > SystemCoreClock / 256) steps /= 2;  // not faster than the PWM, 256 ticks
+  for (uint32_t i = 0; i < steps; i++) {
+    uint32_t a = i * 128 / steps, quarter = a & 32 ? 32 - (a & 31) : a & 31;
+    table[i] = shape == 0 ? (a < 64 ? 255 + QUARTER[quarter] : 255 - QUARTER[quarter]) / 2
+             : shape == 1 ? (i < steps / 2 ? i : steps - i) * 510 / steps
+                          : i * 255 / (steps - 1);
+  }
+  split((SystemCoreClock + steps * hz / 2) / (steps * hz), &prescaler, &period);
+  waveStart(prescaler, period, table, steps);
+  pwmTicks = steps * prescaler * period;
+  pwmShape = SHAPES[shape];
+  return true;
+}
+
 static void cmdGenerator(const char *s) {
-  uint32_t hz, duty = 50;
-  if (!argument(s, 8000000, &hz) || !hz || (!atEnd(s) && !argument(s, 99, &duty)) || !duty || !atEnd(s))
-    return put("G <1 to 8000000 Hz> [duty 1 to 99 %]\r\n");
-  if (mode == HIZ) return put("pins are off in HiZ, choose a mode with m\r\n");
-  uint32_t ticks = (SystemCoreClock + hz / 2) / hz, prescaler = (ticks + 65535) / 65536;
-  for (uint32_t p = prescaler; p <= 2 * prescaler; p++)  // prefer one that divides evenly
-    if (ticks % p == 0) { prescaler = p; break; }
-  uint32_t period = (ticks + prescaler / 2) / prescaler;
-  if (period > 65536) period = 65536;
+  uint32_t hz, duty = 50, prescaler, period;
+  bool ok = argument(s, 8000000, &hz) && hz;
+  if (ok && mode == HIZ) return put("pins are off in HiZ, choose a mode with m\r\n");
+  if (ok && hz <= 10000 && cmdWave(s, hz)) { putRate(); return put(" on PA0\r\n"); }
+  if (!ok || (!atEnd(s) && !argument(s, 99, &duty)) || !duty || !atEnd(s))
+    return put("G <1 to 8000000 Hz> [duty 1 to 99 %]  or  G <1 to 10000 Hz> sine | tri | saw\r\n");
+  split((SystemCoreClock + hz / 2) / hz, &prescaler, &period);
   uint32_t high = (period * duty + 50) / 100;
   if (!high) high = 1;
   if (high == period) high--;
   pwmStart(prescaler, period, high);
   pwmTicks = prescaler * period;
+  pwmShape = "";
   putRate();  // what the clock can really do
   put(" on PA0\r\n");
 }

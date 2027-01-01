@@ -111,6 +111,7 @@ class Swd:
         self.write(DEMCR, 0x01000000)
 
     def run(self):
+        self.write(0xE0002000, 2)  # no breakpoints: a debugger that was cut off may have left some
         self.write(DEMCR, 0)
         self.write(DHCSR, 0xA05F0000)
         self.write(AIRCR, 0x05FA0004)

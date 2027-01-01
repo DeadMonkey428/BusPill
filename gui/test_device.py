@@ -1,8 +1,13 @@
 """python test_device.py    checks device.py against the simulator; no BusPill needed."""
 import os
+import re
+import socket
 import tempfile
+import threading
 import time
 
+import cli
+import gdbserver
 import modbus
 import sensors
 import swd
@@ -197,6 +202,57 @@ chip.option, chip.protected = 0, True
 assert swd.Swd(d).info()["protected"] and job(swd.write_file, out)["error"] == "protected"
 swd.unprotect(d)
 assert not chip.protected and "error" not in job(swd.write_file, out)
+
+# gdb server
+def packet(data): return b"$" + data + b"#%02x" % (sum(data) & 255)
+def ask(data, answers=True):
+    gdb.sendall(packet(data))
+    got = b""
+    while answers and not re.search(rb"\$([^#]*)#..$", got):
+        got += gdb.recv(4096)
+    return got.partition(b"$")[2][:-3].decode()
+said, resets = [], chip.resets
+server = threading.Thread(target=gdbserver.serve, args=(d, 0, said.append), daemon=True)
+server.start()
+wait(lambda: said)
+assert re.fullmatch(r"STM32F103x8/xB, ready for gdb on localhost:\d+", said[0]), said
+gdb = socket.create_connection(("127.0.0.1", int(said[0].rpartition(":")[2])))
+assert "memory-map:read+" in ask(b"qSupported:xmlRegisters=i386") and ask(b"vMustReplyEmpty") == "" and ask(b"?") == "S05"
+assert ask(b"qXfer:features:read:target.xml:0,ffb").startswith("l<?xml") and 'length="0x10000"' in ask(b"qXfer:memory-map:read::0,ffb")
+assert chip.stopped and chip.resets == resets and chip.debug[0xE0042004] == 0x307
+assert ask(b"g") == b"".join(i.to_bytes(4, "little") for i in range(100, 117)).hex() and ask(b"Pf=78563412") == "OK" and ask(b"pf") == "78563412"
+assert ask(b"M20000001,5:1122334455") == "OK" and ask(b"m20000000,8") == "0011223344550000" and ask(b"m30000000,4") == "E01"
+assert ask(b"Z0,8000102,2") == "OK" and chip.debug[0xE0002008] == 0x88000101 and ask(b"Z1,8000104,2") == "OK" and chip.debug[0xE000200C] == 0x48000105
+assert [ask(b"Z1,80002%d0,2" % i) for i in range(5)] == ["OK"] * 4 + ["E0E"] and ask(b"z0,8000102,2") == "OK" and ask(b"Z1,8000240,2") == "OK"  # 6 of them
+assert ask(b"Z2,20000004,4") == "OK" and [chip.debug[0xE0001020 + i] for i in (0, 4, 8)] == [0x20000004, 2, 6] and ask(b"Z2,20000003,4") == "E0E"
+assert ask(b"Z0,20000002,2") == "OK" and chip.ram[0x20000000] == 0xBE001100 and ask(b"z0,20000002,2") == "OK" and chip.ram[0x20000000] == 0x33221100
+assert ask(b"s") == "S05"
+def stop():  # a breakpoint, or Ctrl+C in gdb
+    ask(b"c", False)
+    wait(lambda: not chip.stopped)
+    yield
+    got = b""
+    while b"#" not in got: got += gdb.recv(100)
+    yield got.partition(b"$")[2][:3]
+waiting = stop(); next(waiting); chip.stopped = True
+assert next(waiting) == b"S05"
+waiting = stop(); next(waiting); gdb.sendall(b"\x03")
+assert next(waiting) == b"S02"
+assert ask(b"vFlashErase:08000000,800") == "OK" and ask(b"vFlashWrite:08000000:a}\x03}\x5db") == "OK" and ask(b"vFlashWrite:08000405:xyz") == "OK" and ask(b"vFlashDone") == "OK"
+assert chip.flash[:2048] == (b"a#}b" + b"\xff" * 1020) + b"\xff" * 5 + b"xyz" + b"\xff" * 1016 and chip.flash[2048:5001] == firmware[2048:] and chip.cr == 0x80
+assert bytes.fromhex(ask(b"qRcmd," + b"bla".hex().encode())).startswith(b"monitor commands") and ask(b"qRcmd," + b"reset halt".hex().encode()) == "OK" and chip.stopped
+assert ask(b"vKill;1") == "OK" and not chip.stopped and not any(chip.debug[0xE0002008 + 4 * i] for i in range(6))  # goes on without breakpoints
+server.join(3)
+assert not server.is_alive()
+gdb.close()
+
+# command line
+class Same:  # the connected device, which must stay open here
+    def __getattr__(self, name): return (lambda: None) if name == "close" else getattr(d, name)
+    def __setattr__(self, name, value): setattr(d, name, value)
+assert cli.main(["flash", out], Same()) == 0 and chip.flash[:5001] == firmware and cli.main(["info"], Same()) == 0
+assert cli.main(["flash", out + "x"], Same()) == 1 and cli.main(["flash"], Same()) == 2 and cli.main(["gdb", "x"], Same()) == 2
+
 chip.awake = False
 fails("swd", swd.Swd(d).word, 0x20000000)
 d.all_off()

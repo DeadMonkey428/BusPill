@@ -2,11 +2,18 @@
 
 python buspill.py           connects to a BusPill on USB
 python buspill.py --demo    without hardware, with a simulated BusPill
+python buspill.py info | flash FILE | gdb [PORT]    without a window, see cli.py
 """
 import base64
 import functools
 import os
 import sys
+
+if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("-"):  # before webview, which takes time to load
+    import cli
+    if sys.argv[1] not in cli.COMMANDS:
+        sys.argv[1:] = ["flash"]  # prints the usage
+    sys.exit(cli.main(sys.argv[1:]))
 
 import webview
 

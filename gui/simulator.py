@@ -25,6 +25,7 @@ class Chip:
         self.flash, self.ram = bytearray(FLASH), {}
         self.keys, self.optkeys, self.awake, self.protected, self.stopped, self.resets = [], [], False, False, False, 0
         self.cr, self.ar, self.sr, self.demcr, self.option = 0x80, 0, 0, 0, 0xA5
+        self.debug, self.regs = {0xE0002000: 0x260, 0xE0001000: 0x40000000, 0xE0042004: 0, 0xE000ED30: 0}, list(range(100, 117))  # 6 breakpoints, 4 watchpoints
         self.breaks = -1  # so many more half words are written right
 
     def read(self, a):
@@ -33,6 +34,7 @@ class Chip:
             if self.protected: return None
             return int.from_bytes(self.flash[a - 0x08000000:][:4], "little")
         if 0x20000000 <= a < 0x20005000: return self.ram.get(a, 0)
+        if a in self.debug: return self.debug[a]
         return {0xE000ED00: 0x411FC231, 0xE0042000: 0x20036410, 0x1FFFF7E0: 0xFFFF0040, 0x4002200C: self.sr, 0x40022010: self.cr,
                 0x4002201C: 0x03FFFFFC | self.protected << 1, 0xE000EDF0: 0x01010001 | self.stopped << 17, 0xE000EDFC: self.demcr}.get(a)
 
@@ -65,7 +67,13 @@ class Chip:
             self.option = v & 0xFF
             if self.option == 0xA5 and self.protected: self.flash[:] = b"\xff" * 65536
         elif a == 0xE000EDFC: self.demcr = v
-        elif a == 0xE000EDF0: self.stopped = bool(v & 2)
+        elif a == 0xE000EDF4:
+            if v >> 16: self.regs[v & 31] = self.debug[0xE000EDF8]
+            else: self.debug[0xE000EDF8] = self.regs[v & 31]
+        elif a == 0xE000ED30: self.debug[a] &= ~v
+        elif a in (0xE000EDF8, 0xE0042004) or 0xE0001000 <= a < 0xE0002000: self.debug[a] = v
+        elif 0xE0002000 <= a < 0xE0003000: self.debug[a] = v if a > 0xE0002000 else 0x260 | v & 1
+        elif a == 0xE000EDF0: self.stopped = v & 15 in (3, 13)
         elif a == 0xE000ED0C:
             assert v == 0x05FA0004
             self.resets += 1

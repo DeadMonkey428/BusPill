@@ -98,6 +98,32 @@ pages in the file are erased. On most other Cortex-M chips it can identify the c
 
 Writing and verifying 32 KB takes about 4 seconds.
 
+### Upload and debug from PlatformIO and VS Code
+
+`BusPill.exe` also works as a command, without a window:
+
+| Command | |
+|---|---|
+| `BusPill.exe info` | shows the chip |
+| `BusPill.exe flash firmware.bin` | writes a `.bin` or `.hex`, verifies it and starts the program |
+| `BusPill.exe gdb` | GDB server on `localhost:3333` for one debug session; `gdb 4444` uses another port |
+
+For PlatformIO, add this to `platformio.ini` with your own path. Then "Upload" and "Start Debugging" in VS Code work as with an ST-Link:
+
+```
+upload_protocol = custom
+upload_command = "C:/Tools/BusPill.exe" flash $SOURCE
+debug_tool = custom
+debug_server =
+  C:/Tools/BusPill.exe
+  gdb
+debug_server_ready_pattern = ready for gdb
+```
+
+The debugger has breakpoints (6 in flash on an STM32F1), 4 watchpoints, single steps, registers, memory and loading the program.
+OpenOCD is not needed. Only one program can use the BusPill at a time, so click "Disconnect" in the app first.
+From source, use `python buspill.py flash ...` in the same way.
+
 ## Windows app
 
 ![Windows app](gui/screenshot.png)
@@ -147,8 +173,8 @@ Tested on the board: UART up to 921600 baud and SPI with their pins bridged, DTR
 generator with a logic analyzer. 1-Wire is only tested against simulated sensors, its timing is measured on the board.
 Not yet tested: a real DS18B20, a real SPI flash chip, auto-reset with a real ESP32.
 
-SWD is tested with a Blue Pill (STM32F103C6) as the target: writing, verifying, erasing and the read protection. Not yet tested: the
-reset line, and any other chip.
+SWD is tested with a Blue Pill (STM32F103C6) as the target: writing, verifying, erasing, the read protection, and
+uploading and debugging with PlatformIO on the command line. Not yet tested: the reset line, and any other chip.
 
 The app is tested on the board for the generator, pins, voltages and the UART in all formats (pins bridged). Everything else that needs
 a device on the other end is so far **only tested against simulated ones**: the OLED, all I2C sensors, 1-Wire devices, flash chips,

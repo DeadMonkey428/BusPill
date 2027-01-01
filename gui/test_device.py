@@ -8,6 +8,8 @@ import time
 
 import cli
 import gdbserver
+from webview.util import parse_file_type
+
 import modbus
 import sensors
 import swd
@@ -252,6 +254,10 @@ class Same:  # the connected device, which must stay open here
     def __setattr__(self, name, value): setattr(d, name, value)
 assert cli.main(["flash", out], Same()) == 0 and chip.flash[:5001] == firmware and cli.main(["info"], Same()) == 0
 assert cli.main(["flash", out + "x"], Same()) == 1 and cli.main(["flash"], Same()) == 2 and cli.main(["gdb", "x"], Same()) == 2
+
+# pywebview refuses a file filter it does not like only when the dialog opens
+filters = re.findall(r'"([^"]+)"', "".join(re.findall(r"file_types=\((.*?)\)\)", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "buspill.py"), encoding="utf-8").read())))
+assert filters and all(parse_file_type(f) for f in filters)
 
 chip.awake = False
 fails("swd", swd.Swd(d).word, 0x20000000)

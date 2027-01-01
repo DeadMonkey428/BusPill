@@ -122,7 +122,7 @@ class Api:  # pywebview offers the public methods to the page
 
     @answer
     def swd_choose(self):
-        path = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=("Firmware (*.bin;*.hex)", "*.* (*.*)"))
+        path = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=("Firmware (*.bin;*.hex;*.ihex)",))
         return swd.file_info(path if isinstance(path, str) else path[0]) if path else None
 
     @answer

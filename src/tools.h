@@ -1,32 +1,68 @@
-// Command mode: I2C, SPI and ADC from a serial terminal (see README.md).
-// Bit-banged on purpose: Wire + SPI overflow the C6's 32K flash by 3.4K.
+// Command mode: a Bus Pirate style prompt for UART, I2C, SPI and 1-Wire (see README.md).
+// Buses are bit-banged on purpose: Wire + SPI do not fit into the C6's 32K flash.
 #pragma once
 #include <Arduino.h>
-#include <ctype.h>
-#include <stdlib.h>
 #include <string.h>
+
+#define VERSION "2.0.0"
 
 static const uint8_t SCL_PIN = PB6, SDA_PIN = PB7;
 static const uint8_t CS_PIN = PA15, SCK_PIN = PB3, MISO_PIN = PB4, MOSI_PIN = PB5;
+static const uint8_t OW_PIN = PB9;
 
-static bool putHex(uint8_t b) {  // false = PC stopped reading
+// Hardware access, in main.cpp (simulated in the PC test)
+static void uartBegin(uint32_t baud);
+static void uartEnd();  // also releases the pins
+static void uartPut(uint8_t b);
+static int uartGet();  // -1 = nothing received
+static uint32_t adcMillivolts(int channel);  // PA0 = 0, PA1 = 1
+static void pwmStart(uint32_t prescaler, uint32_t period, uint32_t high);  // PA0, in clock ticks
+static void pwmStop();  // also releases the pin
+static void owLine(bool high, bool pullup);  // PB9, open drain; pinMode() is too slow for 1-Wire
+
+enum Mode : uint8_t { HIZ, UART, I2C, SPI_BUS, ONEWIRE };
+static const char *const MODE_NAME[] = {"HiZ", "UART", "I2C", "SPI", "1WIRE"};
+static Mode mode;
+static uint32_t uartBaud = 115200;
+static uint32_t menuBaud;  // set by "bridge": bridge at this rate until Ctrl+X
+
+static void put(const char *s) { Serial.print(s); }
+static void newline() { put("\r\n"); }
+static bool putDigits(uint8_t b) {  // false = PC stopped reading
   const char *d = "0123456789ABCDEF";
-  char s[3] = {d[b >> 4], d[b & 15], ' '};
-  return Serial.write((const uint8_t *)s, 3) == 3;
+  char s[2] = {d[b >> 4], d[b & 15]};
+  return Serial.write((const uint8_t *)s, 2) == 2;
+}
+static bool putHex(uint8_t b) { put(" 0x"); return putDigits(b); }
+// Ctrl+C stops long commands; other input stays queued as the next command.
+static bool stopped() {
+  if (!Serial.available() || Serial.peek() != 3) return false;
+  Serial.read();
+  return true;
 }
 
-// --- I2C master, open drain, needs external pull-ups, below 100 kHz ---
+// --- I2C master, open drain, below 100 kHz ---
 static bool i2cStuck;  // clock held low by a target for too long
+static bool weakPullups;  // the chip's own 40k: works with short wires only
 
-static void sda(bool v) { digitalWrite(SDA_PIN, v); delayMicroseconds(5); }
+static void drainLine(uint8_t pin, bool v) {
+  // The F1 has no pull-up on open-drain outputs, so "high" becomes an input with pull-up.
+  if (weakPullups && v) pinMode(pin, INPUT_PULLUP);
+  else {
+    digitalWrite(pin, v);
+    if (weakPullups) { pinMode(pin, OUTPUT_OPEN_DRAIN); digitalWrite(pin, LOW); }
+  }
+}
+static void i2cWait() { delayMicroseconds(weakPullups ? 20 : 5); }
+static void sda(bool v) { drainLine(SDA_PIN, v); i2cWait(); }
 static void scl(bool v) {
-  digitalWrite(SCL_PIN, v);
+  drainLine(SCL_PIN, v);
   if (v) {  // clock stretching
     uint32_t t = millis();
     while (!digitalRead(SCL_PIN))
       if (i2cStuck || millis() - t > 25) { i2cStuck = true; break; }
   }
-  delayMicroseconds(5);
+  i2cWait();
 }
 static void i2cStart() { sda(1); scl(1); sda(0); scl(0); }
 static void i2cStop() { sda(0); scl(1); sda(1); }
@@ -35,53 +71,29 @@ static bool i2cWrite(uint8_t b) {  // true = acknowledged
   for (int i = 7; i >= 0; i--) i2cBit(b >> i & 1);
   return !i2cBit(1);
 }
-static uint8_t i2cRead(bool ack) {
+static uint8_t i2cRead() {  // the caller sends ACK or NACK
   uint8_t b = 0;
   for (int i = 0; i < 8; i++) b = b << 1 | i2cBit(1);
-  i2cBit(!ack);
   return b;
 }
-static bool i2cBegin() {
+static void releaseLine(uint8_t p) {  // high through the pull-up
+  digitalWrite(p, HIGH);
+  pinMode(p, weakPullups ? INPUT_PULLUP : OUTPUT_OPEN_DRAIN);
+}
+static void i2cPins() { releaseLine(SCL_PIN); releaseLine(SDA_PIN); }
+static bool i2cReady() {
   i2cStuck = false;
-  digitalWrite(SCL_PIN, HIGH);
-  digitalWrite(SDA_PIN, HIGH);
-  pinMode(SCL_PIN, OUTPUT_OPEN_DRAIN);
-  pinMode(SDA_PIN, OUTPUT_OPEN_DRAIN);
+  i2cPins();
   delayMicroseconds(50);
+  // Open wires may still read high: pull both low once and see whether they come back.
+  // SDA only moves while SCL is low, so targets just see one clock pulse.
+  scl(0); sda(0); sda(1); scl(1);
   // A target interrupted in mid-read may hold SDA: clock it free.
   for (int i = 0; i < 9 && !digitalRead(SDA_PIN); i++) { scl(0); scl(1); }
-  if (digitalRead(SCL_PIN) && digitalRead(SDA_PIN)) return true;
-  Serial.println("error: bus low (pull-ups to 3.3V missing?)");
+  if (!i2cStuck && digitalRead(SDA_PIN)) return true;
+  i2cPins();
+  put("error: bus low, pull-ups missing? (P = weak internal ones)");
   return false;
-}
-
-static void cmdScan() {
-  if (!i2cBegin()) return;
-  int found = 0;
-  for (uint8_t a = 0x08; a < 0x78 && !i2cStuck; a++) {
-    i2cStart();
-    bool ack = i2cWrite(a << 1);
-    i2cStop();
-    if (ack && !i2cStuck) { putHex(a); found++; }
-  }
-  Serial.println(i2cStuck ? "error: clock stuck low" : found ? "" : "none");
-}
-
-static void cmdI2c(uint8_t addr, uint32_t nread, const uint8_t *tx, int ntx) {
-  if (!i2cBegin()) return;
-  bool ok = true;
-  if (ntx || !nread) {
-    i2cStart();
-    ok = i2cWrite(addr << 1);
-    for (int i = 0; ok && i < ntx; i++) ok = i2cWrite(tx[i]);
-  }
-  if (ok && nread) {
-    i2cStart();
-    ok = i2cWrite(addr << 1 | 1);
-    for (uint32_t i = 0; ok && !i2cStuck && i < nread; i++) putHex(i2cRead(i + 1 < nread));
-  }
-  i2cStop();
-  Serial.println(i2cStuck ? "error: clock stuck low" : ok ? "ok" : "error: no ack");
 }
 
 // --- SPI master, mode 0, MSB first ---
@@ -96,109 +108,570 @@ static uint8_t spiByte(uint8_t out) {
   return in;
 }
 
-static void cmdSpi(uint32_t nread, const uint8_t *tx, int ntx) {
-  digitalWrite(CS_PIN, HIGH);
-  digitalWrite(SCK_PIN, LOW);
-  pinMode(CS_PIN, OUTPUT);
-  pinMode(SCK_PIN, OUTPUT);
-  pinMode(MOSI_PIN, OUTPUT);
-  pinMode(MISO_PIN, INPUT);
-  digitalWrite(CS_PIN, LOW);
-  for (int i = 0; i < ntx; i++) spiByte(tx[i]);
-  for (uint32_t i = 0; i < nread && putHex(spiByte(0)); i++) {}
-  digitalWrite(CS_PIN, HIGH);
-  Serial.println("ok");
+// --- 1-Wire master, standard speed. Interrupts are off where microseconds count. ---
+static bool owReset() {  // true = a device answered
+  owLine(0, weakPullups);
+  delayMicroseconds(480);
+  noInterrupts();
+  owLine(1, weakPullups);
+  delayMicroseconds(70);
+  bool present = !digitalRead(OW_PIN);
+  interrupts();
+  delayMicroseconds(410);
+  return present && digitalRead(OW_PIN);  // still low = no pull-up, not a device
 }
-
-static void cmdAdc() {  // ponytail: assumes VDDA = 3300 mV, use VREFINT if accuracy matters
-  analogReadResolution(12);
-  for (uint32_t pin : {(uint32_t)PA0, (uint32_t)PA1}) {
-    uint32_t sum = 0;
-    for (int i = 0; i < 16; i++) sum += analogRead(pin);
-    Serial.print(sum * 3300 / (16 * 4095));
-    Serial.print(" mV ");
+static bool owBit(bool v) {  // writing 1 and reading are the same
+  noInterrupts();
+  owLine(0, weakPullups);
+  delayMicroseconds(v ? 2 : 60);
+  owLine(1, weakPullups);
+  if (v) delayMicroseconds(8);
+  bool r = digitalRead(OW_PIN);
+  interrupts();
+  delayMicroseconds(v ? 55 : 10);
+  return r;
+}
+static uint8_t owByte(uint8_t out) {  // 0xFF = read
+  uint8_t in = 0;
+  for (int i = 0; i < 8; i++) in |= owBit(out >> i & 1) << i;
+  return in;
+}
+static uint8_t owCrc(const uint8_t *p, int n) {  // over data and its CRC byte: 0 = good
+  uint8_t crc = 0;
+  while (n--) {
+    crc ^= *p++;
+    for (int i = 0; i < 8; i++) crc = crc & 1 ? crc >> 1 ^ 0x8C : crc >> 1;
   }
-  Serial.println("ok");
+  return crc;
+}
+// Finds the next device after the one in rom. last = bit where the previous search turned
+// to 0 although 1 was possible too (-1 = start); returns the new one, -1 = this was the
+// last device, -2 = nothing answered.
+static int owSearch(uint8_t *rom, int last) {
+  if (!owReset()) return -2;
+  owByte(0xF0);
+  int turn = -1;
+  for (int i = 0; i < 64; i++) {
+    uint8_t &b = rom[i >> 3], mask = 1 << (i & 7);
+    bool one = owBit(1), zero = owBit(1), v = one;
+    if (one && zero) return -2;
+    if (!one && !zero) {  // devices differ here
+      v = i == last || (i < last && b & mask);
+      if (!v) turn = i;
+    }
+    owBit(v);
+    b = v ? b | mask : b & ~mask;
+  }
+  return turn;
 }
 
-// Leave the target alone when command mode ends.
-static void toolsRelease() {
-  for (uint8_t p : {SCL_PIN, SDA_PIN, CS_PIN, SCK_PIN, MISO_PIN, MOSI_PIN}) pinMode(p, INPUT);
+// --- pins and modes ---
+struct Pin { char port; uint8_t number, pin; Mode owner; };  // owner: mode that uses the pin
+static const Pin PINS[] = {
+  {'A', 0, PA0, HIZ}, {'A', 1, PA1, HIZ}, {'B', 8, PB8, HIZ}, {'B', 9, PB9, ONEWIRE},
+  {'A', 9, PA9, UART}, {'A', 10, PA10, UART}, {'B', 6, PB6, I2C}, {'B', 7, PB7, I2C},
+  {'A', 15, PA15, SPI_BUS}, {'B', 3, PB3, SPI_BUS}, {'B', 4, PB4, SPI_BUS}, {'B', 5, PB5, SPI_BUS}};
+
+static bool busOpen;  // between [ and ]
+static bool duplex;   // SPI, opened with {
+static bool ackDue;   // I2C: a byte was read, ACK or NACK depends on what follows
+
+static uint32_t pwmTicks;  // generator period, 0 = off
+
+static void setMode(Mode m) {
+  uartEnd();
+  pwmStop();
+  pwmTicks = 0;
+  for (const Pin &p : PINS) pinMode(p.pin, INPUT);
+  busOpen = duplex = ackDue = weakPullups = false;
+  mode = m;
+  if (m == UART) uartBegin(uartBaud);
+  if (m == I2C) i2cPins();
+  if (m == ONEWIRE) releaseLine(OW_PIN);
+  if (m == SPI_BUS) {
+    digitalWrite(CS_PIN, HIGH);
+    digitalWrite(SCK_PIN, LOW);
+    for (uint8_t p : {CS_PIN, SCK_PIN, MOSI_PIN}) pinMode(p, OUTPUT);
+  }
+}
+static void toolsRelease() { setMode(HIZ); }
+
+static void prompt() {
+  put(mode == HIZ ? "BusPill" : MODE_NAME[mode]);
+  put("> ");
+}
+static void showMenu() {  // when the port opens
+  put("\r\nBusPill " VERSION "  m = mode, ? = help\r\n");
+  prompt();
 }
 
-static bool parseNum(const char *s, int base, uint32_t max, uint32_t *out) {
-  if (!s || !isxdigit((unsigned char)*s)) return false;
-  char *end;
-  unsigned long v = strtoul(s, &end, base);
-  if (*end || v > max) return false;
+// --- number parsing: 31, 0x1F, 0b11111 ---
+static bool number(const char *&s, uint32_t max, uint32_t *out) {
+  uint32_t base = 10, v = 0;
+  if (s[0] == '0' && (s[1] | 32) == 'x') { base = 16; s += 2; }
+  else if (s[0] == '0' && (s[1] | 32) == 'b') { base = 2; s += 2; }
+  const char *first = s;
+  for (;; s++) {
+    uint32_t c = *s | 32, d = c >= 'a' ? c - 'a' + 10 : c >= '0' + 0u && c <= '9' ? c - '0' : 99;
+    if (d >= base) break;
+    if (v > (max - d) / base || d > max) return false;
+    v = v * base + d;
+  }
   *out = v;
+  return s != first;
+}
+// Like number(), for command arguments: skips spaces before, needs a space or the end after.
+static bool argument(const char *&s, uint32_t max, uint32_t *out) {
+  while (*s == ' ') s++;
+  return number(s, max, out) && (!*s || *s == ' ');
+}
+static bool atEnd(const char *s) {
+  while (*s == ' ') s++;
+  return !*s;
+}
+
+// --- bus syntax: [ { ] } r 0x1F "text" d D, each value with an optional :count ---
+static const char *label;  // what the output line shows at the moment
+static void section(const char *s) {
+  if (!label || strcmp(label, s)) { if (label) put("  "); put(s); label = s; }
+}
+static void line(const char *s) { if (label) newline(); put(s); label = s; }
+
+static void finishRead(bool ack) {
+  if (!ackDue) return;
+  ackDue = false;
+  i2cBit(!ack);
+  put(ack ? " ACK" : " NACK");
+}
+static bool showUart(int b) {
+  section("RX");
+  bool ok = putHex(b);
+  if (b > ' ' && b < 127) { char s[4] = {'\'', (char)b, '\'', 0}; put(s); }
+  return ok;
+}
+
+// One step of a transaction. false = stop here (the error is already shown).
+static bool busStep(char op, uint8_t value) {
+  switch (op) {
+    case '[': case '{':
+      if (mode == I2C) {
+        finishRead(false);
+        if (!busOpen) { if (label) { newline(); label = nullptr; } if (!i2cReady()) { label = ""; return false; } }
+        i2cStart();
+        line("START");
+      } else if (mode == SPI_BUS) {
+        digitalWrite(CS_PIN, LOW);
+        duplex = op == '{';
+        line("CS low");
+      } else if (mode == ONEWIRE) {
+        line("RESET");
+        if (!digitalRead(OW_PIN)) { put("  error: line low, pull-up missing? (P = weak internal one)"); return false; }
+        put(owReset() ? " ok" : " no device");
+      } else while (uartGet() >= 0) {}  // forget what came in before
+      busOpen = true;
+      break;
+    case ']':
+      if (mode == I2C) {
+        if (busOpen) { finishRead(false); i2cStop(); }
+        line("STOP");
+      } else if (mode == SPI_BUS) {
+        digitalWrite(CS_PIN, HIGH);
+        duplex = false;
+        line("CS high");
+      } else if (mode == UART) {  // show the answer, until nothing came for 50 ms
+        for (uint32_t t = millis(); millis() - t < 50 && !stopped();) {
+          int b = uartGet();
+          if (b >= 0) { if (!showUart(b)) break; t = millis(); }
+        }
+      }
+      busOpen = false;
+      break;
+    case 'r':
+      if (mode == UART) {
+        uint32_t t = millis();
+        int b;
+        while ((b = uartGet()) < 0)
+          if (millis() - t > 1000 || stopped()) { section("timeout"); return false; }
+        return showUart(b);
+      }
+      if (mode == I2C) {
+        finishRead(true);
+        value = i2cRead();
+        ackDue = true;
+      } else value = mode == ONEWIRE ? owByte(0xFF) : spiByte(0xFF);
+      section("RX");
+      if (!putHex(value)) return false;
+      break;
+    default:  // write
+      if (mode == I2C) finishRead(false);
+      section("TX");
+      if (!putHex(value)) return false;
+      if (mode == UART) uartPut(value);
+      if (mode == ONEWIRE) owByte(value);
+      if (mode == I2C) put(i2cWrite(value) ? " ACK" : " NACK");
+      if (mode == SPI_BUS) {
+        uint8_t in = spiByte(value);
+        if (duplex) { section("RX"); putHex(in); }
+      }
+  }
+  if (i2cStuck) { put("  error: clock stuck low"); busOpen = ackDue = false; i2cPins(); return false; }
   return true;
 }
 
-static uint32_t menuBaud;  // set by "uart": bridge at this rate until Ctrl+X
-
-static void showMenu() {
-  Serial.print("\r\n1 UART 115200   uart <baud>\r\n"
-               "2 I2C scan      i2c <addr> <nread> [hex..]\r\n"
-               "3 SPI flash ID  spi <nread> [hex..]\r\n"
-               "4 ADC PA0 PA1\r\n> ");
+// Runs a transaction, or with run = false only checks it, so a typo never reaches the bus.
+// Returns the position of the mistake, nullptr = fine.
+static const char *transaction(const char *s, bool run) {
+  bool open = busOpen;
+  while (*s) {
+    const char *at = s;
+    char op = *s;
+    uint32_t value = 0, count = 1;
+    if (op == ' ' || op == ',') { s++; continue; }
+    if (strchr("[{]}", op)) {
+      s++;
+      open = op == '[' || op == '{';
+      if (run && !busStep(op == '}' ? ']' : op, 0)) return nullptr;
+      continue;
+    }
+    if (op == '"') {
+      const char *end = strchr(++s, '"');
+      if (!end || (mode == I2C && !open)) return at;
+      for (; s < end; s++) if (run && !busStep('w', *s)) return nullptr;
+      s++;
+      continue;
+    }
+    bool delay = (op | 32) == 'd';
+    if (op == 'r' || delay) s++;
+    else if (number(s, 255, &value)) op = 'w';
+    else return at;
+    if (*s == ':' && (!number(++s, 65535, &count) || !count)) return at;
+    if (*s && !strchr(" ,[{]}\"", *s)) return at;
+    if (mode == I2C && !open && !delay) return at;
+    if (run && op == 'd') { delayMicroseconds(count); continue; }
+    for (; run && count; count--) {
+      if (stopped()) { section("stopped"); return nullptr; }
+      if (op == 'D') ::delay(1);
+      else if (!busStep(op, value)) return nullptr;
+    }
+  }
+  return nullptr;
 }
 
-static void runCommand(char *line) {
-  char *cmd = strtok(line, " ");
-  if (!cmd) return showMenu();
-  if (cmd[0] >= '1' && cmd[0] <= '4' && !cmd[1]) {
-    static const uint8_t jedec = 0x9F;
-    switch (cmd[0]) {
-      case '1': menuBaud = 115200; break;
-      case '2': cmdScan(); break;
-      case '3': cmdSpi(3, &jedec, 1); break;
-      case '4': cmdAdc(); break;
+// --- commands ---
+static void putRate() {  // pwmTicks in Hz with two decimals
+  uint32_t rest = SystemCoreClock % pwmTicks;
+  rest = pwmTicks > 1000000 ? rest / (pwmTicks / 100) : rest * 100 / pwmTicks;
+  Serial.print((uint32_t)(SystemCoreClock / pwmTicks));
+  put(rest < 10 ? ".0" : ".");
+  Serial.print(rest);
+  put(" Hz");
+}
+
+static void cmdInfo() {
+  put("BusPill " VERSION ", mode ");
+  put(MODE_NAME[mode]);
+  switch (mode) {
+    case HIZ: put(": all pins off"); break;
+    case UART:
+      put("\r\nTX PA9  RX PA10  ");
+      Serial.print(uartBaud);
+      put(" baud 8N1");
+      break;
+    case I2C:
+      put("\r\nSCL PB6  SDA PB7  weak pull-ups ");
+      put(weakPullups ? "on" : "off");
+      break;
+    case SPI_BUS: put("\r\nCS PA15  SCK PB3  MISO PB4  MOSI PB5  mode 0"); break;
+    case ONEWIRE:
+      put("\r\nData PB9  weak pull-up ");
+      put(weakPullups ? "on" : "off");
+      break;
+  }
+  put("\r\nPA0 PA1  volts, 3.3 V max   PA0  generator ");
+  if (pwmTicks) putRate(); else put("off");
+  newline();
+}
+
+static void cmdHelp() {
+  put("m [name]  mode: hiz uart i2c spi 1wire\r\n"
+      "i  info and pins     v  volts at PA0 PA1\r\n"
+      "a PB8 / A PB8 / @ PB8  pin low / high / read\r\n"
+      "G <Hz> [duty %]  generator on PA0     g  off\r\n");
+  if (mode == HIZ) return;
+  put("[ ]  start, stop     r:5  read 5\r\n"
+      "0x1F 31 0b101 \"text\"  write     0x55:3  repeat\r\n"
+      "d:10 D:10  wait us, ms     Ctrl+C  stop\r\n");
+  put(mode == UART ? "baud <rate>   bridge  (Ctrl+X ends it)\r\n"
+    : mode == I2C  ? "scan     p / P  weak pull-ups off / on\r\n"
+    : mode == ONEWIRE ? "scan     temp  DS18B20     p / P  weak pull-up off / on\r\n"
+                   : "{  start, also show bytes read while writing\r\nflash  ID     dump <address> <count>\r\n");
+}
+
+static void cmdScan() {
+  if (!i2cReady()) return newline();
+  busOpen = ackDue = false;
+  bool found = false;
+  for (uint8_t a = 0x08; a < 0x78 && !i2cStuck; a++) {
+    i2cStart();
+    bool ack = i2cWrite(a << 1);
+    i2cStop();
+    if (!ack || i2cStuck) continue;
+    found = true;
+    putHex(a);
+    put("  (W");
+    putHex(a << 1);
+    put(", R");
+    putHex(a << 1 | 1);
+    put(")\r\n");
+  }
+  if (i2cStuck) { put("error: clock stuck low\r\n"); i2cPins(); }
+  else if (!found) put("none\r\n");
+}
+
+// Lists all 1-Wire devices; with temp also reads the DS18x20 sensors.
+static void cmdOneWire(bool temp) {
+  if (!digitalRead(OW_PIN)) return put("error: line low, pull-up missing? (P = weak internal one)\r\n");
+  if (!owReset()) return put("no device\r\n");
+  if (temp) {  // all sensors measure at once
+    owByte(0xCC);
+    owByte(0x44);
+    for (int i = 0; i < 750; i++) { if (stopped()) return put("stopped\r\n"); ::delay(1); }
+  }
+  uint8_t rom[8] = {0}, data[9];
+  int last = -1;
+  do {
+    last = owSearch(rom, last);
+    if (last < -1 || !rom[0] || owCrc(rom, 8))  // a dead line reads as zeros, whose CRC is "good"
+      return put("error: bad answer, check wires and pull-up\r\n");
+    for (uint8_t b : rom) putHex(b);
+    if (temp && (rom[0] == 0x28 || rom[0] == 0x22 || rom[0] == 0x3B || rom[0] == 0x10)) {
+      owReset();
+      owByte(0x55);
+      for (uint8_t b : rom) owByte(b);
+      owByte(0xBE);
+      for (uint8_t &b : data) b = owByte(0xFF);
+      int32_t t = (int16_t)(data[1] << 8 | data[0]);
+      if (rom[0] == 0x10) t *= 8;  // DS18S20: half degrees
+      t = t * 100 / 16;
+      if (owCrc(data, 9) || (!data[4] && !data[5])) put("  read error");
+      else {
+        put(t < 0 ? "  -" : "  ");
+        uint32_t a = t < 0 ? -t : t;
+        Serial.print(a / 100);
+        put(a % 100 < 10 ? ".0" : ".");
+        Serial.print(a % 100);
+        put(" C");
+      }
     }
-    if (!menuBaud) Serial.print("> ");
+    newline();
+  } while (last >= 0 && !stopped());
+}
+
+static void cmdGenerator(const char *s) {
+  uint32_t hz, duty = 50;
+  if (!argument(s, 8000000, &hz) || !hz || (!atEnd(s) && !argument(s, 99, &duty)) || !duty || !atEnd(s))
+    return put("G <1 to 8000000 Hz> [duty 1 to 99 %]\r\n");
+  if (mode == HIZ) return put("pins are off in HiZ, choose a mode with m\r\n");
+  uint32_t ticks = (SystemCoreClock + hz / 2) / hz, prescaler = (ticks + 65535) / 65536;
+  for (uint32_t p = prescaler; p <= 2 * prescaler; p++)  // prefer one that divides evenly
+    if (ticks % p == 0) { prescaler = p; break; }
+  uint32_t period = (ticks + prescaler / 2) / prescaler;
+  if (period > 65536) period = 65536;
+  uint32_t high = (period * duty + 50) / 100;
+  if (!high) high = 1;
+  if (high == period) high--;
+  pwmStart(prescaler, period, high);
+  pwmTicks = prescaler * period;
+  putRate();  // what the clock can really do
+  put(" on PA0\r\n");
+}
+
+static void spiCommand(uint8_t cmd) {
+  digitalWrite(CS_PIN, HIGH);
+  busOpen = duplex = false;
+  digitalWrite(CS_PIN, LOW);
+  spiByte(cmd);
+}
+
+static void cmdFlash() {
+  uint8_t id[3];
+  spiCommand(0x9F);
+  for (uint8_t &b : id) b = spiByte(0xFF);
+  digitalWrite(CS_PIN, HIGH);
+  if (id[0] == id[1] && id[1] == id[2]) return put("no flash found\r\n");
+  put("ID");
+  for (uint8_t b : id) putHex(b);
+  if (id[2] >= 10 && id[2] < 32) { put("  "); Serial.print((uint32_t)1 << (id[2] - 10)); put(" KB"); }
+  newline();
+}
+
+static void cmdDump(uint32_t address, uint32_t count) {
+  spiCommand(0x03);
+  for (int i = 16; i >= 0; i -= 8) spiByte(address >> i);
+  for (uint32_t i = 0; i < count; i++) {
+    if (!(i & 15)) {
+      if (i) newline();
+      if (stopped()) { put("stopped"); break; }
+      for (int k = 16; k >= 0; k -= 8) putDigits((address + i) >> k);
+      put(":");
+    }
+    put(" ");
+    if (!putDigits(spiByte(0xFF))) break;
+  }
+  digitalWrite(CS_PIN, HIGH);
+  newline();
+}
+
+static void cmdPin(char op, const char *s) {
+  while (*s == ' ') s++;
+  const Pin *found = nullptr;
+  uint32_t n;
+  if ((*s | 32) == 'p') {
+    char port = s[1] & ~32;
+    const char *d = s + 2;
+    if (s[1] && argument(d, 15, &n) && atEnd(d))
+      for (const Pin &p : PINS) if (p.port == port && p.number == n) found = &p;
+  }
+  if (!found) return put("pins: PA0 PA1 PA9 PA10 PA15 PB3-PB9\r\n");
+  if (pwmTicks && found->pin == PA0) return put("pin is used by the generator, g = off\r\n");
+  if (op != '@' && mode == HIZ) return put("pins are off in HiZ, choose a mode with m\r\n");
+  if (found->owner != HIZ && found->owner == mode) {
+    if (op != '@') return put("pin is used by this mode\r\n");
+  } else if (op == '@') pinMode(found->pin, INPUT);
+  else {
+    digitalWrite(found->pin, op == 'A');
+    pinMode(found->pin, OUTPUT);
+  }
+  put(digitalRead(found->pin) ? "1\r\n" : "0\r\n");
+}
+
+static bool choosing;  // the next line answers the mode menu
+
+static bool chooseMode(const char *s) {
+  while (*s == ' ') s++;
+  for (int m = HIZ; m <= ONEWIRE; m++) {
+    const char *name = MODE_NAME[m], *c = s;
+    while (*name && (*c | 32) == (*name | 32)) { name++; c++; }
+    if (*name) { c = s; if (*c == '1' + m) c++; else continue; }
+    if (!atEnd(c)) continue;
+    setMode((Mode)m);
+    cmdInfo();
+    return true;
+  }
+  return false;
+}
+
+// If s starts with this word, returns what follows it.
+static const char *word(const char *s, const char *w) {
+  size_t n = strlen(w);
+  return !strncmp(s, w, n) && (!s[n] || s[n] == ' ') ? s + n : nullptr;
+}
+
+static void runCommand(const char *s) {
+  const char *a;
+  uint32_t x, y;
+  while (*s == ' ') s++;
+  if (choosing) {
+    choosing = false;
+    if (*s && !chooseMode(s)) put("unchanged\r\n");
     return;
   }
-  if (!strcmp(cmd, "uart")) {
-    uint32_t b;
-    if (parseNum(strtok(NULL, " "), 10, 2000000, &b) && b >= 1200) { menuBaud = b; return; }
+  if (!*s) return;
+  if ((a = word(s, "m"))) {
+    if (!atEnd(a)) { if (!chooseMode(a)) put("modes: hiz uart i2c spi 1wire\r\n"); return; }
+    put("1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE\r\n");
+    choosing = true;
+    return;
   }
-  bool i2c = !strcmp(cmd, "i2c");
-  if (i2c || !strcmp(cmd, "spi")) {
-    uint32_t addr = 0, nread = 0, v;
-    uint8_t tx[64];
-    int ntx = 0;
-    bool ok = !i2c || parseNum(strtok(NULL, " "), 16, 0x7F, &addr);
-    ok = ok && parseNum(strtok(NULL, " "), 10, i2c ? 65536 : 0x1000000, &nread);
-    for (char *t; ok && (t = strtok(NULL, " "));) {
-      ok = ntx < (int)sizeof tx && parseNum(t, 16, 0xFF, &v);
-      if (ok) tx[ntx++] = v;
+  if (strchr("aA@", *s) && (!s[1] || s[1] == ' ')) return cmdPin(*s, s + 1);
+  if ((a = word(s, "?")) && atEnd(a)) return cmdHelp();
+  if ((a = word(s, "i")) && atEnd(a)) return cmdInfo();
+  if ((a = word(s, "v")) && atEnd(a)) {
+    for (int c = 0; c < 2; c++) {
+      put(c ? "  PA1 " : "PA0 ");
+      if (!c && pwmTicks) { put("generator"); continue; }
+      Serial.print(adcMillivolts(c));
+      put(" mV");
     }
-    if (ok) {
-      if (i2c) cmdI2c(addr, nread, tx, ntx);
-      else cmdSpi(nread, tx, ntx);
-      Serial.print("> ");
+    return newline();
+  }
+  if ((a = word(s, "G"))) return cmdGenerator(a);
+  if ((a = word(s, "g")) && atEnd(a)) { pwmStop(); pwmTicks = 0; return; }
+  if (mode == UART) {
+    if ((a = word(s, "bridge")) && atEnd(a)) { menuBaud = uartBaud; return put("bridge, Ctrl+X ends it\r\n"); }
+    if ((a = word(s, "baud"))) {
+      if (!argument(a, 2000000, &x) || x < 1200 || !atEnd(a)) return put("baud 1200 to 2000000\r\n");
+      uartBaud = x;
+      uartBegin(x);
       return;
     }
   }
-  showMenu();
+  if (mode == I2C || mode == ONEWIRE) {
+    if ((a = word(s, "scan")) && atEnd(a)) return mode == I2C ? cmdScan() : cmdOneWire(false);
+    if (mode == ONEWIRE && (a = word(s, "temp")) && atEnd(a)) return cmdOneWire(true);
+    if ((*s | 32) == 'p' && atEnd(s + 1)) {
+      weakPullups = *s == 'P';
+      busOpen = ackDue = false;
+      return mode == I2C ? i2cPins() : releaseLine(OW_PIN);
+    }
+  }
+  if (mode == SPI_BUS) {
+    if ((a = word(s, "flash")) && atEnd(a)) return cmdFlash();
+    if ((a = word(s, "dump"))) {
+      if (!argument(a, 0xFFFFFF, &x) || !argument(a, 0x1000000, &y) || !y || !atEnd(a))
+        return put("dump <address> <count>\r\n");
+      return cmdDump(x, y);
+    }
+  }
+  if (mode == HIZ) return put("unknown, or choose a mode first: m, ? = help\r\n");
+  const char *wrong = transaction(s, false);
+  if (wrong) {
+    put("error at: ");
+    put(wrong);
+    return put(mode == I2C && !busOpen ? "  (I2C starts with [, ? = help)\r\n" : "  (? = help)\r\n");
+  }
+  label = nullptr;
+  i2cStuck = false;
+  transaction(s, true);
+  if (mode == I2C) finishRead(false);
+  if (label) newline();
 }
 
 static void toolsPoll() {
-  static char line[220];
+  static char line[200], previous[200];
   static size_t len;
   static char prev;
+  static uint8_t escape;  // 1 = after ESC, 2 = inside an arrow key sequence
   while (!menuBaud && Serial.available()) {
     char c = Serial.read();
     bool crlf = c == '\n' && prev == '\r';
     prev = c;
     if (crlf) continue;
-    if (c == '\r' || c == '\n') {
-      Serial.print("\r\n");
-      if (len >= sizeof line) Serial.print("error: line too long\r\n> ");
-      else { line[len] = 0; runCommand(line); }
+    if (escape) {
+      if (escape == 1 && (c == '[' || c == 'O')) { escape = 2; continue; }
+      bool up = escape == 2 && c == 'A';
+      if (escape == 2 && (c < '@' || c > '~')) continue;
+      escape = 0;
+      if (!up) continue;
+      while (len) { put("\b \b"); len--; }  // arrow up: previous line
+      strcpy(line, previous);
+      len = strlen(line);
+      put(line);
+    } else if (c == 27) escape = 1;
+    else if (c == '\r' || c == '\n') {
+      newline();
+      if (len >= sizeof line) put("error: line too long\r\n");
+      else {
+        line[len] = 0;
+        if (len && !choosing) strcpy(previous, line);
+        runCommand(line);
+      }
       len = 0;
-    } else if (c == '\b' || c == 0x7F) {
-      if (len) { len--; Serial.print("\b \b"); }
+      if (menuBaud) break;
+      if (choosing) put("Mode> "); else prompt();
+    } else if (c == 3) { put("^C\r\n"); len = 0; choosing = false; prompt(); }
+    else if (c == '\b' || c == 0x7F) {
+      if (len) { len--; put("\b \b"); }
     } else if (len < sizeof line && c >= ' ') {
       Serial.write((const uint8_t *)&c, 1);  // echo
       if (len < sizeof line - 1) line[len] = c;

@@ -1,8 +1,8 @@
 #include "tools.h"
 #include "usbd_cdc_if.h"
 
-// Baud rate and format follow the PC. Below 1200 baud (use 300) the port shows a menu
-// for UART/I2C/SPI/ADC. A bridge started from the menu ends with Ctrl+X or on closing the port.
+// Baud rate and format follow the PC. Below 1200 baud (use 300) the port is a command prompt,
+// see tools.h. A bridge started there ends with Ctrl+X or on closing the port.
 static const uint32_t MIN_BAUD = 1200;
 
 // Core bug: with the USB receive queue full, the core re-arms the endpoint with a
@@ -30,26 +30,57 @@ static void driveReset() {
   else if (millis() - lastLow > 20) digitalWrite(EN_PIN, HIGH);
 }
 
-Uart Target(PA10, PA9);  // RX, TX = USART1
 static bool commandMode;
 
-// USART1 receive by circular DMA (channel 5): the core's interrupt per byte loses data
-// from 460800 baud on. The core still does setup and transmit.
-static uint8_t rxRing[1024];
+// USART1 on registers: the core's driver costs 3K of flash, and its interrupt per byte
+// loses data from 460800 baud on. DMA channel 5 receives into a ring, channel 4 sends.
+static uint8_t rxRing[1024], txBlock[64];
 static size_t rxPos;
+enum { PARITY_NONE = 0, PARITY_EVEN = USART_CR1_M | USART_CR1_PCE, PARITY_ODD = PARITY_EVEN | USART_CR1_PS, TWO_STOP = 1 };
 
-static void startRxDma() {
-  USART1->CR1 &= ~(USART_CR1_RXNEIE | USART_CR1_PEIE);
-  USART1->CR3 &= ~USART_CR3_EIE;
+static bool txBusy() { return DMA1_Channel4->CNDTR; }
+static void txFlush() {
+  if (!(USART1->CR1 & USART_CR1_UE)) return;
+  while (txBusy() || !(USART1->SR & USART_SR_TC)) {}
+}
+static void txStart(size_t n) {  // sends txBlock; only when not txBusy()
+  if (!n) return;
+  DMA1_Channel4->CCR = 0;
+  DMA1_Channel4->CPAR = (uint32_t)&USART1->DR;
+  DMA1_Channel4->CMAR = (uint32_t)txBlock;
+  DMA1_Channel4->CNDTR = n;
+  USART1->SR = ~USART_SR_TC;
+  DMA1_Channel4->CCR = DMA_CCR_MINC | DMA_CCR_DIR | DMA_CCR_EN;
+}
+
+static void uartEnd() {
+  if (RCC->APB2ENR & RCC_APB2ENR_USART1EN) txFlush();
+  pinMode(PA9, INPUT);
+  pinMode(PA10, INPUT);
+  DMA1_Channel5->CCR = 0;
+  if (RCC->APB2ENR & RCC_APB2ENR_USART1EN) USART1->CR1 = 0;
+}
+
+static void uartSetup(uint32_t baud, uint32_t config) {
+  __HAL_RCC_USART1_CLK_ENABLE();
   __HAL_RCC_DMA1_CLK_ENABLE();
+  txFlush();
+  USART1->CR1 = 0;
+  USART1->BRR = (HAL_RCC_GetPCLK2Freq() + baud / 2) / baud;
+  USART1->CR2 = config & TWO_STOP ? USART_CR2_STOP_1 : 0;
+  USART1->CR3 = USART_CR3_DMAR | USART_CR3_DMAT;
   DMA1_Channel5->CCR = 0;
   DMA1_Channel5->CPAR = (uint32_t)&USART1->DR;
   DMA1_Channel5->CMAR = (uint32_t)rxRing;
   DMA1_Channel5->CNDTR = sizeof rxRing;
   rxPos = 0;
-  DMA1_Channel5->CCR = DMA_CCR_PL | DMA_CCR_PSIZE_0 | DMA_CCR_MINC | DMA_CCR_CIRC | DMA_CCR_EN;
-  USART1->CR3 |= USART_CR3_DMAR;
+  DMA1_Channel5->CCR = DMA_CCR_PL | DMA_CCR_MINC | DMA_CCR_CIRC | DMA_CCR_EN;
+  pinMode(PA10, INPUT_PULLUP);
+  USART1->CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE | (config & ~TWO_STOP);
+  // PA9 as alternate output, after the USART drives it high: no glitch on TX.
+  GPIOA->CRH = (GPIOA->CRH & ~0xF0u) | 0xB0u;
 }
+static void uartBegin(uint32_t baud) { uartSetup(baud, PARITY_NONE); }
 
 static int readRx(uint8_t *buf, int max) {
   size_t head = (sizeof rxRing - DMA1_Channel5->CNDTR) % sizeof rxRing;
@@ -60,13 +91,74 @@ static int readRx(uint8_t *buf, int max) {
   }
   return n;
 }
+static int uartGet() { uint8_t b; return readRx(&b, 1) ? b : -1; }
+static void uartPut(uint8_t b) {
+  while (txBusy()) {}
+  txBlock[0] = b;
+  txStart(1);
+}
+
+static uint32_t adcMillivolts(int channel) {  // ponytail: assumes VDDA = 3300 mV, use VREFINT if accuracy matters
+  __HAL_RCC_ADC1_CLK_ENABLE();
+  MODIFY_REG(RCC->CFGR, RCC_CFGR_ADCPRE, RCC_CFGR_ADCPRE_DIV6);
+  GPIOA->CRL &= ~(0xFu << (4 * channel));  // analog input
+  ADC1->CR1 = 0;
+  ADC1->CR2 = ADC_CR2_ADON;
+  delayMicroseconds(5);
+  ADC1->CR2 |= ADC_CR2_CAL;
+  while (ADC1->CR2 & ADC_CR2_CAL) {}
+  ADC1->SMPR2 = 0x3F;  // longest sampling time for channels 0 and 1
+  ADC1->SQR1 = 0;
+  ADC1->SQR3 = channel;
+  uint32_t sum = 0;
+  for (int i = 0; i < 16; i++) {
+    ADC1->CR2 |= ADC_CR2_ADON;  // starts one conversion
+    while (!(ADC1->SR & ADC_SR_EOC)) {}
+    sum += ADC1->DR;
+  }
+  ADC1->CR2 = 0;
+  pinMode(channel ? PA1 : PA0, INPUT);
+  return sum * 3300 / (16 * 4095);
+}
+
+static void pwmStart(uint32_t prescaler, uint32_t period, uint32_t high) {  // TIM2 channel 1
+  __HAL_RCC_TIM2_CLK_ENABLE();
+  TIM2->CR1 = 0;
+  TIM2->PSC = prescaler - 1;
+  TIM2->ARR = period - 1;
+  TIM2->CCR1 = high;
+  TIM2->CCMR1 = TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1;  // PWM mode 1
+  TIM2->CCER = TIM_CCER_CC1E;
+  TIM2->EGR = TIM_EGR_UG;
+  TIM2->CR1 = TIM_CR1_CEN;
+  GPIOA->CRL = (GPIOA->CRL & ~0xFu) | 0xBu;  // PA0 as alternate output
+}
+static void owLine(bool high, bool pullup) {
+  GPIOB->BSRR = high ? 1u << 9 : 1u << 25;
+  // input with pull-up (8) or open drain output (7)
+  GPIOB->CRH = (GPIOB->CRH & ~0xF0u) | (high && pullup ? 0x80u : 0x70u);
+}
+static void pwmStop() {
+  __HAL_RCC_TIM2_CLK_ENABLE();
+  if (!(TIM2->CR1 & TIM_CR1_CEN)) return;
+  pinMode(PA0, INPUT);
+  TIM2->CR1 = 0;
+}
 
 static uint32_t lineConfig() {
-  bool two = Serial.stopbits() == USBSerial::TWO_STOP_BITS;
+  uint32_t c = Serial.stopbits() == USBSerial::TWO_STOP_BITS ? TWO_STOP : 0;
   switch (Serial.paritytype()) {
-    case USBSerial::EVEN_PARITY: return two ? SERIAL_8E2 : SERIAL_8E1;
-    case USBSerial::ODD_PARITY: return two ? SERIAL_8O2 : SERIAL_8O1;
-    default: return two ? SERIAL_8N2 : SERIAL_8N1;
+    case USBSerial::EVEN_PARITY: return c | PARITY_EVEN;
+    case USBSerial::ODD_PARITY: return c | PARITY_ODD;
+    default: return c;
+  }
+}
+
+static void resetPins() {  // EN and IO0 belong to the bridge only
+  for (uint8_t p : {EN_PIN, IO0_PIN}) {
+    pinMode(p, INPUT);  // the core ignores digitalWrite() before the first pinMode()
+    digitalWrite(p, HIGH);
+    pinMode(p, OUTPUT_OPEN_DRAIN);
   }
 }
 
@@ -77,22 +169,26 @@ static void followHost() {
   bool open = hostLines & 1, menu = b < MIN_BAUD;
   if (!menu || !open) menuBaud = 0;
   static uint32_t menuDue;  // delayed: PC programs flush their input right after opening
-  if (menu && open && !(wasOpen && commandMode) && !menuBaud) menuDue = millis() + 150;
+  if (menu && open && !wasOpen) menuDue = millis() + 150;
   if (!menu || !open) menuDue = 0;
   if (menuDue && (int32_t)(millis() - menuDue) >= 0) { menuDue = 0; showMenu(); }
+  if (commandMode && wasOpen && !open) toolsRelease();  // nobody is watching: all pins off
   wasOpen = open;
-  if (menuBaud) b = menuBaud;
+  if (menuBaud) { b = menuBaud; c = PARITY_NONE; }
   if (b == baud && c == config) return;
   baud = b;
   config = c;
   bool wasCommand = commandMode;
   commandMode = b < MIN_BAUD;
-  if (wasCommand && !commandMode) toolsRelease();
-  if (!commandMode) {
-    Target.end();
-    Target.begin(b, c);
-    startRxDma();
+  if (commandMode) {
+    // Ctrl+X comes back to UART mode, everything else starts with all pins off.
+    if (menu && open && mode == UART) { setMode(UART); newline(); prompt(); }
+    else { toolsRelease(); if (open && !menuDue) menuDue = millis() + 150; }
+    return;
   }
+  if (wasCommand || !(USART1->CR1 & USART_CR1_UE)) resetPins();
+  if (!menuBaud) mode = HIZ;
+  uartSetup(b, c);
 }
 
 void setup() {
@@ -100,10 +196,8 @@ void setup() {
   Serial.dtr(false);  // send to the PC even without DTR: esptool clears it after a reset
   coreControl = USBD_CDC_fops.Control;
   USBD_CDC_fops.Control = onControl;
-  digitalWrite(EN_PIN, HIGH);
-  digitalWrite(IO0_PIN, HIGH);
-  pinMode(EN_PIN, OUTPUT_OPEN_DRAIN);
-  pinMode(IO0_PIN, OUTPUT_OPEN_DRAIN);
+  __HAL_RCC_DMA1_CLK_ENABLE();
+  __HAL_RCC_USART1_CLK_ENABLE();
   pinMode(PC13, OUTPUT);
   digitalWrite(PC13, LOW);  // on-board LED on = bridge running
   followHost();
@@ -112,17 +206,17 @@ void setup() {
 void loop() {
   static uint32_t last;  // last transfer in either direction
   followHost();
-  driveReset();
   if (commandMode) return toolsPoll();
-  uint8_t buf[64];
+  driveReset();
   int n = Serial.available();
-  if (n > 0) {
-    n = Serial.readBytes(buf, min(n, (int)sizeof buf));
-    uint8_t *esc = menuBaud ? (uint8_t *)memchr(buf, 0x18, n) : nullptr;  // Ctrl+X
-    if (esc) { menuBaud = 0; n = esc - buf; }
-    Target.write(buf, n);
+  if (n > 0 && !txBusy()) {
+    n = Serial.readBytes(txBlock, min(n, (int)sizeof txBlock));
+    uint8_t *esc = menuBaud ? (uint8_t *)memchr(txBlock, 0x18, n) : nullptr;  // Ctrl+X
+    if (esc) { menuBaud = 0; n = esc - txBlock; }
+    txStart(n);
     last = millis();
   }
+  uint8_t buf[64];
   n = readRx(buf, sizeof buf);
   if (n > 0) { Serial.write(buf, n); last = millis(); }
   // LED (active low): steady on = idle, blinking = data moving

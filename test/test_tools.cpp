@@ -4,7 +4,8 @@
 #include <cstdio>
 
 FakeSerial Serial;
-static int mode[NPINS], level[NPINS];
+static int pinm[NPINS], level[NPINS];  // pin modes and output levels
+static bool i2cFloating = false;  // open wires keep the last driven level
 static bool pullups = true, stretchForever = false;
 
 // I2C device: first written byte = register pointer, auto-increment
@@ -15,12 +16,16 @@ static bool lastScl = true, lastSda = true;
 // SPI flash: 9F = JEDEC id, 03 aa aa aa = read (data = low address byte)
 static bool lastSck, miso; static int sbits; static uint8_t srx, sout; static int sbyte; static uint8_t scmd; static uint32_t saddr;
 
-static bool line(int p) { return mode[p] == OUTPUT_OPEN_DRAIN ? (level[p] && pullups) : pullups; }
-static bool sclLine() { return line(PB6) && !stretchForever; }
-static bool sdaLine() { return line(PB7) && devSda; }
+static bool wire(int p) {
+  static bool held[NPINS];
+  if (!i2cFloating) held[p] = true;
+  else if (pinm[p] == OUTPUT_OPEN_DRAIN) { if (!level[p]) held[p] = false; return held[p]; }
+  return pinm[p] == OUTPUT_OPEN_DRAIN ? (level[p] && pullups) : pinm[p] == INPUT_PULLUP || pullups; }
+static bool sclWire() { return wire(PB6) && !stretchForever; }
+static bool sdaWire() { return wire(PB7) && devSda; }
 
 static void i2cEdge() {
-  bool c = sclLine(), d = sdaLine();
+  bool c = sclWire(), d = sdaWire();
   if (c && lastScl && d != lastSda) {
     active = !d; bits = 0; byteNo = 0; ackPhase = reading = addressed = false; devSda = true;
   } else if (active && c && !lastScl) {
@@ -37,12 +42,12 @@ static void i2cEdge() {
         if (byteNo == 0) { addressed = ack = (shift >> 1) == 0x48; startRead = ack && (shift & 1); }
         else if (addressed) { ack = true; if (byteNo == 1) ptr = shift; else regs[ptr++] = shift; }
         byteNo++; devSda = !ack;
-        if (startRead) { reading = true; masterAck = true; lastScl = c; lastSda = sdaLine(); return; }
+        if (startRead) { reading = true; masterAck = true; lastScl = c; lastSda = sdaWire(); return; }
       }
     }
     if (reading && !ackPhase) devSda = shift >> (7 - bits) & 1;
   }
-  lastScl = c; lastSda = sdaLine();
+  lastScl = c; lastSda = sdaWire();
 }
 static void spiEdge(int pin) {
   if (pin == PA15) { sbits = sbyte = 0; saddr = 0; sout = 0; }
@@ -64,55 +69,240 @@ static void spiEdge(int pin) {
   }
   lastSck = c;
 }
-static void changed(int p) { if (p == PB6 || p == PB7) i2cEdge(); if (p == PA15 || p == PB3) spiEdge(p); }
-void pinMode(int p, int m) { mode[p] = m; if (p == PB6 || p == PB7) i2cEdge(); }
+// 1-Wire: two DS18B20, each answers in the time slots the master starts.
+static bool owPullup = true, owFloating = false;  // floating: keeps the last driven level
+struct Sensor {
+  uint8_t rom[8]; int16_t raw;
+  enum { IDLE, ROMCMD, SEARCH, MATCH, FUNCTION, SEND } st = IDLE;
+  int n = 0; uint8_t sr = 0, out[9]; uint64_t lowUntil = 0; bool converted = false;
+  void reset() { st = ROMCMD; n = 0; lowUntil = nowUs + 150; }
+  bool sends(bool &bit) {  // in this slot
+    if (st == SEARCH && n % 3 < 2) { bit = (rom[n / 24] >> (n / 3 % 8) & 1) ^ (n % 3); return true; }
+    if (st == SEND) { bit = n < 72 ? out[n / 8] >> (n % 8) & 1 : 1; return true; }
+    return false;
+  }
+  void slot(bool bit) {  // what the master wrote
+    if (st == SEARCH) {
+      if (n % 3 == 2 && bit != (rom[n / 24] >> (n / 3 % 8) & 1)) st = IDLE;
+      if (++n == 192) st = IDLE;
+    } else if (st == SEND) n++;
+    else if (st == MATCH) { if (bit != (rom[n / 8] >> (n % 8) & 1)) st = IDLE; else if (++n == 64) { st = FUNCTION; n = 0; } }
+    else if (st == ROMCMD || st == FUNCTION) {
+      sr = sr >> 1 | (bit ? 128 : 0);
+      if (++n < 8) return;
+      n = 0;
+      if (st == ROMCMD) st = sr == 0xF0 ? SEARCH : sr == 0x55 ? MATCH : sr == 0xCC ? FUNCTION : IDLE;
+      else if (sr == 0x44) { converted = true; st = IDLE; }
+      else if (sr == 0xBE) {
+        uint8_t d[9] = {(uint8_t)raw, (uint8_t)(raw >> 8), 0x4B, 0x46, 0x7F, 0xFF, 0x0C, 0x10, 0};
+        if (!converted) { d[0] = 0x50; d[1] = 5; }
+        d[8] = owCrc(d, 8);
+        memcpy(out, d, 9); st = SEND;
+      } else st = IDLE;
+    }
+  }
+};
+static Sensor sensors[2];
+static int sensorCount;
+static bool owLow() { return pinm[PB9] == OUTPUT_OPEN_DRAIN && !level[PB9]; }
+static uint64_t owFell; static bool owWasLow;
+static void owEdge() {
+  bool low = owLow();
+  if (low == owWasLow) return;
+  owWasLow = low;
+  if (low) {
+    owFell = nowUs;
+    for (int i = 0; i < sensorCount; i++) { bool b; if (sensors[i].sends(b) && !b) sensors[i].lowUntil = nowUs + 30; }
+  } else {
+    uint64_t t = nowUs - owFell;
+    for (int i = 0; i < sensorCount; i++) if (t >= 480) sensors[i].reset(); else sensors[i].slot(t < 15);
+  }
+}
+static bool owWire() {
+  if (owLow()) return false;
+  for (int i = 0; i < sensorCount; i++) if (nowUs < sensors[i].lowUntil) return false;
+  if (owFloating) return !owFell && !owWasLow;
+  return owPullup || pinm[PB9] == INPUT_PULLUP;
+}
+static void changed(int p) { if (p == PB9) owEdge(); if (p == PB6 || p == PB7) i2cEdge(); if (p == PA15 || p == PB3) spiEdge(p); }
+void pinMode(int p, int m) { pinm[p] = m; changed(p == PA15 || p == PB3 ? -1 : p); }
 void digitalWrite(int p, int v) { if (level[p] == v) return; level[p] = v; changed(p); }
-int digitalRead(int p) { return p == PB6 ? sclLine() : p == PB7 ? sdaLine() : p == PB4 ? miso : level[p]; }
+int digitalRead(int p) { return p == PB6 ? sclWire() : p == PB7 ? sdaWire() : p == PB4 ? miso : p == PB9 ? owWire() : level[p]; }
+
+// UART target: answers "AT" with "OK"
+static std::string uartIn, uartOut; static uint32_t uartRate;
+static void uartBegin(uint32_t baud) { uartRate = baud; uartIn.clear(); }
+static void uartEnd() { uartRate = 0; }
+static void uartPut(uint8_t b) { uartOut += (char)b; if (uartOut == "AT") uartIn = "OK"; }
+static int uartGet() { if (uartIn.empty()) return -1; int b = (uint8_t)uartIn[0]; uartIn.erase(0, 1); return b; }
+static uint32_t adcMillivolts(int c) { return c ? 0 : 3300; }
+
+static void owLine(bool high, bool) { drainLine(OW_PIN, high); }
+static uint32_t pwmPsc, pwmPeriod, pwmHigh;
+static void pwmStart(uint32_t p, uint32_t n, uint32_t h) { pwmPsc = p; pwmPeriod = n; pwmHigh = h; }
+static void pwmStop() { pwmPsc = 0; }
 
 static int failed;
-static void check(const std::string &cmd, const std::string &want) {
+static void report(bool ok, const std::string &what, const std::string &want) {
+  printf("%s  %.60s\n", ok ? "ok  " : "FAIL", what.c_str());
+  if (!ok) { failed++; printf("  want %s\n  got  %s\n", want.c_str(), Serial.out.c_str()); }
+}
+// want ending in ... = only the beginning counts
+static void check(const std::string &cmd, std::string want, const char *nextPrompt) {
   Serial.out.clear(); Serial.in = cmd + "\r\n"; toolsPoll();
-  std::string shown = cmd.substr(0, 220) + "\r\n";  // echo, then the answer and a prompt
-  bool ok = want == "<menu>" ? Serial.out.find("1 UART") != std::string::npos : Serial.out == shown + want + "> ";
-  if (!ok) failed++;
-  printf("%s  %.40s\n", ok ? "ok  " : "FAIL", cmd.c_str());
-  if (!ok) printf("  want %s  got  %s\n", want.c_str(), Serial.out.c_str());
+  std::string shown = cmd.substr(0, 200) + "\r\n";  // echo, then the answer and a prompt
+  bool ok;
+  if (want.size() > 3 && want.substr(want.size() - 3) == "...") {
+    std::string begin = shown + want.substr(0, want.size() - 3), end = std::string("\r\n") + nextPrompt;
+    ok = Serial.out.compare(0, begin.size(), begin) == 0 && Serial.out.size() >= end.size() &&
+         Serial.out.compare(Serial.out.size() - end.size(), end.size(), end) == 0;
+  } else ok = Serial.out == shown + want + nextPrompt;
+  report(ok, cmd, want);
+}
+static void expect(bool ok, const char *what) { report(ok, what, "see above"); }
+static bool released() {
+  for (int p = 0; p < NPINS; p++) if (pinm[p] != INPUT) return false;
+  return uartRate == 0 && pwmPsc == 0;
 }
 
 int main() {
-  const std::string help = "<menu>";
-  check("2", "48 \n");
-  check("i2c 48 0 10 DE AD BE", "ok\n");
-  check("i2c 48 3 10", "DE AD BE ok\n");
-  check("i2c 48 1 11", "AD ok\n");
-  check("i2c 48 2", "BE 00 ok\n");  // pointer continues at 0x12
-  check("i2c 20 1 00", "error: no ack\n");
-  check("spi 3 9F", "EF 40 16 ok\n");
-  check("spi 4 03 00 01 FE", "FE FF 00 01 ok\n");
-  check("4", "3300 mV 0 mV ok\n");
-  check("i2c 80 1", help);
-  check("i2c 48 1 1FF", help);
-  check("i2c 48 -1", help);
-  check("spi", help);
-  check("bogus", help);
-  check(std::string(300, 'x'), "error: line too long\r\n");
-  check("i2c 48 1 10", "DE ok\n");
-  stretchForever = true;
-  check("2", "error: bus low (pull-ups to 3.3V missing?)\n");
-  stretchForever = false; pullups = false;
-  check("2", "error: bus low (pull-ups to 3.3V missing?)\n");
-  pullups = true;
-  check("2", "48 \n");
-  check("", help);
-  check("2", "48 \n");
-  check("3", "EF 40 16 ok\n");
-  Serial.out.clear(); Serial.in = "i2c 48 1 1x\b0\r"; toolsPoll();
-  if (Serial.out.find("DE ok") == std::string::npos) { failed++; printf("FAIL backspace\n"); }
-  check("uart 300", help);
-  Serial.in = "uart 9600\rabc"; toolsPoll();
-  if (menuBaud != 9600 || Serial.in != "abc") { failed++; printf("FAIL uart\n"); }  // rest belongs to the bridge
+  const char *H = "BusPill> ", *U = "UART> ", *I = "I2C> ", *S = "SPI> ";
   toolsRelease();
-  for (int p : {PA15, PB3, PB4, PB5, PB6, PB7}) if (mode[p] != INPUT) { failed++; printf("FAIL release\n"); }
+  expect(released(), "starts with all pins off");
+  check("", "", H);
+  check("i", "BusPill " VERSION ", mode HiZ: all pins off\r\n...", H);
+  check("?", "m [name]...", H);
+  check("v", "PA0 3300 mV  PA1 0 mV\r\n", H);
+  check("bogus", "unknown...", H);
+  check("[0x90]", "unknown...", H);
+  check("A PB8", "pins are off in HiZ...", H);
+  check("@ PB8", "0\r\n", H);
+  check("m", "1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE\r\n", "Mode> ");
+  check("9", "unchanged\r\n", H);
+  check("m xyz", "modes: ...", H);
+  check("m", "1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE\r\n", "Mode> ");
+  check("3", "BusPill " VERSION ", mode I2C...", I);
+
+  check("scan", " 0x48  (W 0x90, R 0x91)\r\n", I);
+  check("[0x90 0x10 0xDE 173 0b10111110]", "START  TX 0x90 ACK 0x10 ACK 0xDE ACK 0xAD ACK 0xBE ACK\r\nSTOP\r\n", I);
+  check("[0x90 0x10 [0x91 r:3]", "START  TX 0x90 ACK 0x10 ACK\r\nSTART  TX 0x91 ACK  RX 0xDE ACK 0xAD ACK 0xBE NACK\r\nSTOP\r\n", I);
+  check("[0x90 0x20 \"Hi\" 0x55:2]", "START  TX 0x90 ACK 0x20 ACK 0x48 ACK 0x69 ACK 0x55 ACK 0x55 ACK\r\nSTOP\r\n", I);
+  check("[0x90 0x20 d:10 D:2 [0x91 r r r r]", "START  TX 0x90 ACK 0x20 ACK\r\nSTART  TX 0x91 ACK  RX 0x48 ACK 0x69 ACK 0x55 ACK 0x55 NACK\r\nSTOP\r\n", I);
+  check("[0x40]", "START  TX 0x40 NACK\r\nSTOP\r\n", I);
+  check("[0x90 0x11", "START  TX 0x90 ACK 0x11 ACK\r\n", I);  // a transaction may span lines
+  check("[0x91 r]", "START  TX 0x91 ACK  RX 0xAD NACK\r\nSTOP\r\n", I);
+  check("0x90", "error at: 0x90  (I2C starts with...", I);
+  for (const char *bad : {"[0x90 0x100]", "[0x90 12z]", "[0x90 0x]", "[0x90 \"abc]", "[r:0]", "[r:70000]", "[r5]", "[0b2]", "[99999999999]"}) {
+    uint8_t before = regs[0]; uint8_t p = ptr;
+    check(bad, "error at: ...", I);
+    expect(ptr == p && regs[0] == before && !active, "  nothing sent");
+  }
+  stretchForever = true;
+  check("scan", "error: bus low...", I);
+  check("[0x90]", "error: bus low...", I);
+  stretchForever = false; pullups = false;
+  check("scan", "error: bus low...", I);
+  pullups = true;
+  toolsRelease(); setMode(I2C);
+  i2cFloating = true;
+  check("scan", "error: bus low...", I);
+  i2cFloating = false; pullups = false;
+  check("P", "", I);
+  check("scan", " 0x48  (W 0x90, R 0x91)\r\n", I);
+  check("[0x90 0x10 [0x91 r:2]", "START  TX 0x90 ACK 0x10 ACK\r\nSTART  TX 0x91 ACK  RX 0xDE ACK 0xAD NACK\r\nSTOP\r\n", I);
+  check("p", "", I);
+  check("scan", "error: bus low...", I);
+  pullups = true;
+  check("A PB6", "pin is used...", I);
+  check("A PB8", "1\r\n", I);
+  expect(pinm[PB8] == OUTPUT && level[PB8], "  PB8 high");
+  check("a pb8", "0\r\n", I);
+  check("a PA11", "pins: ...", I);
+  check("a PC13", "pins: ...", I);
+  check("flash", "error at: ...", I);
+
+  check("m spi", "BusPill " VERSION ", mode SPI...", S);
+  expect(pinm[PB8] == INPUT && level[PA15] == 1, "mode change releases PB8, CS high");
+  check("flash", "ID 0xEF 0x40 0x16  4096 KB\r\n", S);
+  check("[0x9F r:3]", "CS low  TX 0x9F  RX 0xEF 0x40 0x16\r\nCS high\r\n", S);
+  check("{0x9F 0xFF}", "CS low  TX 0x9F  RX 0x00  TX 0xFF  RX 0xEF\r\nCS high\r\n", S);
+  check("dump 0x1FE 18", "0001FE: FE FF 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D\r\n00020E: 0E 0F\r\n", S);
+  check("dump 1", "dump <address> <count>\r\n", S);
+  check("dump 0 0", "dump <address> <count>\r\n", S);
+  check("dump 0x1000000 1", "dump <address> <count>\r\n", S);
+
+  check("m 2", "BusPill " VERSION ", mode UART...", U);
+  expect(uartRate == 115200, "  115200");
+  check("baud 9600", "", U);
+  expect(uartRate == 9600, "  9600");
+  check("baud 300", "baud 1200...", U);
+  check("[\"AT\"]", "TX 0x41 0x54  RX 0x4F'O' 0x4B'K'\r\n", U);
+  check("r", "timeout\r\n", U);
+
+  check("G", "G <1 to...", U);
+  for (const char *bad : {"G 0", "G 8000001", "G 1000 0", "G 1000 100", "G 1000 50 1", "G x"}) check(bad, "G <1 to...", U);
+  check("G 1000", "1000.00 Hz on PA0\r\n", U);
+  expect(pwmPsc == 1 && pwmPeriod == 48000 && pwmHigh == 24000, "  48 MHz / 48000, half high");
+  check("v", "PA0 generator  PA1 0 mV\r\n", U);
+  check("@ PA0", "pin is used by the gen...", U);
+  check("i", "BusPill " VERSION ", mode UART...", U);
+  expect(Serial.out.find("generator 1000.00 Hz") != std::string::npos, "  i shows it");
+  check("G 7 25", "7.00 Hz on PA0\r\n", U);
+  check("G 7000000 1", "6857142.85 Hz on PA0\r\n", U);
+  expect(pwmPeriod == 7 && pwmHigh == 1, "  at least one tick high");
+  for (uint32_t hz = 1; hz <= 8000000; hz += hz / 3 + 1) {  // setting must be as close as the clock allows
+    Serial.in = "G " + std::to_string(hz) + " 99\r"; toolsPoll();
+    double got = 48e6 / pwmPsc / pwmPeriod, tick = (double)hz * hz / 48e6;
+    if (pwmPsc > 65536 || pwmPeriod > 65536 || pwmHigh >= pwmPeriod || got - hz > tick + hz * 2e-5 || hz - got > tick + hz * 2e-5)
+      expect(false, ("G " + std::to_string(hz)).c_str());
+  }
+  check("g", "", U);
+  expect(pwmPsc == 0, "  off");
+  check("G 50", "50.00 Hz on PA0\r\n", U);
+
+  check("m 5", "BusPill " VERSION ", mode 1WIRE...", "1WIRE> ");
+  const char *W = "1WIRE> ";
+  expect(pwmPsc == 0, "mode change stops the generator");
+  check("scan", "no device\r\n", W);
+  check("[", "RESET no device\r\n", W);
+  const uint8_t ids[2][7] = {{0x28, 0xFF, 1, 2, 3, 4, 5}, {0x28, 0xFE, 1, 2, 3, 4, 5}};
+  for (int i = 0; i < 2; i++) { memcpy(sensors[i].rom, ids[i], 7); sensors[i].rom[7] = owCrc(ids[i], 7); }
+  sensors[0].raw = 345; sensors[1].raw = -2;  // 21.5625 and -0.125
+  uint8_t known[] = {0x02, 0x1C, 0xB8, 0x01, 0, 0, 0};  // example from Maxim's application note 27
+  expect(owCrc(known, 7) == 0xA2, "CRC of a known number");
+  sensorCount = 1;
+  check("[0xCC 0xBE r:2]", "RESET ok  TX 0xCC 0xBE  RX 0x50 0x05\r\n", W);
+  sensorCount = 2;
+  check("scan", " 0x28...", W);
+  expect(Serial.out.find(" 0x28 0xFF 0x01") != std::string::npos && Serial.out.find(" 0x28 0xFE 0x01") != std::string::npos, "  both found");
+  check("temp", " 0x28...", W);
+  expect(Serial.out.find("  21.56 C\r\n") != std::string::npos && Serial.out.find("  -0.12 C\r\n") != std::string::npos, "  both temperatures");
+  owPullup = false;
+  check("scan", "error: line low...", W);
+  check("[0xCC]", "RESET  error: line low...", W);
+  owFloating = true; owFell = 0; sensorCount = 0;
+  check("scan", "no device\r\n", W);
+  owFell = 0;
+  check("[", "RESET no device\r\n", W);
+  owFloating = false; sensorCount = 2;
+  check("P", "", W);
+  check("scan", " 0x28...", W);
+  owPullup = true;
+  check("A PB9", "pin is used...", W);
+  check("m uart", "BusPill " VERSION ", mode UART...", U);
+
+  Serial.out.clear(); Serial.in = "r:\x1b[Dx\b2\r"; toolsPoll();
+  expect(Serial.out.find("r:x\b \b2\r\ntimeout") == 0, "backspace, ignored arrow key");
+  Serial.out.clear(); Serial.in = "\x1b[A\r"; toolsPoll();
+  expect(Serial.out.find("r:2\r\ntimeout") == 0, "arrow up repeats the line");
+  Serial.out.clear(); Serial.in = "D:60000\r\x03"; toolsPoll();
+  expect(Serial.out.find("stopped") != std::string::npos && Serial.in.empty(), "Ctrl+C stops");
+  check(std::string(300, 'x'), "error: line too long\r\n", U);
+  Serial.in = "bridge\rabc"; toolsPoll();
+  expect(menuBaud == 9600 && Serial.in == "abc", "bridge, rest of the input belongs to it");
+  menuBaud = 0;
+  check("m hiz", "BusPill " VERSION ", mode HiZ...", H);
+  expect(released(), "HiZ releases all pins");
   printf(failed ? "%d FAILED\n" : "all passed\n", failed);
   return failed != 0;
 }

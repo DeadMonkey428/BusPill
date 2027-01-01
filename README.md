@@ -1,13 +1,13 @@
 # BusPill
 
-USB to UART, I2C, SPI and ADC on a Blue Pill (STM32F103C6), with a printable case and stickers.
+USB to UART, I2C, SPI, 1-Wire and ADC, plus a frequency generator, on a Blue Pill (STM32F103C6), with a printable case and stickers.
 
 ![Case](enclosure/Vorschau.png)
 
 One USB serial port, two modes, chosen by the baud rate the PC opens it with:
 
 - **1200 baud and up:** UART bridge. Baud rate, parity and stop bits follow the PC; always 8 data bits.
-- **300 baud:** menu for UART, I2C, SPI and ADC. It appears when the port opens; Enter shows it again.
+- **300 baud:** command prompt for all functions, modelled on the Bus Pirate.
 
 | Function | Pins | 5 V tolerant input |
 |---|---|---|
@@ -15,7 +15,9 @@ One USB serial port, two modes, chosen by the baud rate the PC opens it with:
 | Auto-reset EN / IO0 | PB8 / PB9 | yes |
 | I2C SCL / SDA | PB6 / PB7 | yes |
 | SPI CS / SCK / MISO / MOSI | PA15 / PB3 / PB4 / PB5 | yes, except PB5 |
+| 1-Wire | PB9 | yes |
 | ADC | PA0, PA1 | **no**, 3.3 V max |
+| Frequency generator | PA0 | output, 3.3 V |
 
 PA11/PA12 are USB: leave them free. I2C needs pull-ups (most modules have them).
 Never power one side of a wired link while the other is off: the powered side feeds the other one
@@ -27,23 +29,50 @@ PB8 -> EN (reset), PB9 -> IO0 (boot select) lets esptool put an ESP32 into flash
 transistor pair on ESP32 boards: RTS only = EN low, DTR only = IO0 low, both or none = released. The pins are
 open drain, so the target needs its usual pull-ups. Connect them straight to EN/IO0, not to a transistor circuit.
 
-## Menu (300 baud, end with Enter)
+## Command prompt (300 baud)
 
-`1` UART bridge at 115200, `2` I2C scan, `3` SPI flash ID, `4` ADC. A bridge started here (also with `uart <baud>`)
-ends with Ctrl+X or on closing the port. Ctrl+X is not passed on, so for binary data open the port at the real
-baud rate instead. Input is echoed.
+It starts in HiZ mode: all pins off, so you can wire things up safely. Closing the port goes back to HiZ.
 
-Addresses (7 bit) and data in hex, read counts in decimal.
+```
+BusPill> m
+1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE
+Mode> 3
+I2C> scan
+ 0x3C  (W 0x78, R 0x79)
+I2C> [0x78 0x00 [0x79 r:2]
+START  TX 0x78 ACK 0x00 ACK
+START  TX 0x79 ACK  RX 0x03 ACK 0x03 NACK
+STOP
+```
 
-| Command | Does |
+| Everywhere | |
 |---|---|
-| `uart 921600` | bridge at any rate from 1200 baud, the terminal stays at 300 |
-| `i2c 48 2 00` | write `00` to device 0x48, then read 2 bytes |
-| `i2c 48 0 01 60` | write only |
-| `spi 3 9F` | send `9F`, then read 3 bytes (flash JEDEC ID) |
-| `spi 256 03 00 00 00` | read 256 bytes from flash address 0 |
+| `m`, `m i2c` | choose a mode: `hiz`, `uart`, `i2c`, `spi`, `1wire` |
+| `i`, `?` | pins and settings, help for the current mode |
+| `v` | voltage at PA0 and PA1, assuming a 3.3 V supply |
+| `a PB8`, `A PB8`, `@ PB8` | pin low, high (3.3 V), read; not for pins the mode uses, no output in HiZ |
+| `G 1000`, `G 1000 25`, `g` | 1 kHz on PA0, the same with 25 % duty, off; 1 Hz to 8 MHz in any mode but HiZ, shows the frequency really set (the chip's internal clock can be off by about 1 %) |
+| arrow up, Ctrl+C | previous line, stop a long command |
 
-The ADC reads PA0 and PA1 in mV, assuming a 3.3 V supply. SPI is mode 0, MSB first. I2C and SPI are bit-banged because the Arduino drivers do not fit into 32K.
+| Bus syntax | |
+|---|---|
+| `[` `]` | I2C start and stop, SPI chip select low and high, 1-Wire reset (`[` only), UART: forget old input and show the answer |
+| `0x1F` `31` `0b11111` `"text"` | write; numbers without a prefix are decimal |
+| `r` | read a byte |
+| `0x55:3`, `r:5` | repeat |
+| `d:10`, `D:10` | wait 10 us, 10 ms |
+
+A line with a mistake is rejected as a whole, nothing is sent. I2C addresses are the full first byte, as on the wire;
+`scan` shows both the write and the read address.
+
+| Mode | Extra commands |
+|---|---|
+| UART | `baud 9600`; `bridge` passes everything through until Ctrl+X (for binary data open the port at the real baud rate instead) |
+| I2C | `scan`; `P` / `p` turns weak internal pull-ups on / off, enough for a module on short wires |
+| SPI | `{` instead of `[` also shows the bytes read while writing; `flash` shows the chip ID; `dump 0 256` reads 256 bytes from address 0 |
+| 1WIRE | `scan` lists all devices; `temp` reads all DS18B20 sensors; `P` / `p` as for I2C. Sensors need 3.3 V on their supply pin and a pull-up of about 4.7k |
+
+SPI is mode 0, MSB first. I2C and SPI are bit-banged because the Arduino drivers do not fit into 32K.
 
 ## Enclosure
 
@@ -58,8 +87,8 @@ Stickers: `Aufkleber-A4.pdf` (print at 100 %, check the 100 mm line) and `Aufkle
 ## Build and test
 
 `pio run`, `pio run -t upload` (ST-Link on the SWD pins).
-Command mode has a PC test with simulated chips: see the top of `test/test_tools.cpp`.
+The command prompt has a PC test with simulated chips: see the top of `test/test_tools.cpp`.
 
-Status: UART (up to 921600 baud), menu and DTR/RTS are tested on the board with TX and RX bridged. SPI output
-(CS, SCK, MOSI) is checked with a logic analyzer, SPI input with MOSI and MISO bridged, neither yet with a real SPI chip.
-I2C scan, write and read are tested with an SSD1306 display. Auto-reset is not yet tested with a real ESP32.
+Tested on the board: UART up to 921600 baud and SPI with their pins bridged, DTR/RTS, I2C with an SSD1306 display, and the
+generator with a logic analyzer. 1-Wire is only tested against simulated sensors, its timing is measured on the board.
+Not yet tested: a real DS18B20, a real SPI flash chip, auto-reset with a real ESP32.

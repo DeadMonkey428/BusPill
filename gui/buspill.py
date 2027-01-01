@@ -147,7 +147,9 @@ def main():
     else:
         device = Device()
     api = Api(device)
-    window = webview.create_window("BusPill", os.path.join(HERE, "index.html"), js_api=api, width=1240, height=840,
+    page = os.path.join(HERE, "index.html")
+    page += f"?{os.stat(page).st_mtime_ns}"  # WebView2 may show a stored old page after an update otherwise
+    window = webview.create_window("BusPill", page, js_api=api, width=1240, height=840,
                                    min_size=(1000, 680), background_color="#14202b")
     api._window = window
     window.events.closed += device.close  # releases all pins

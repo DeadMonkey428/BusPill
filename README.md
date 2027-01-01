@@ -1,6 +1,6 @@
 # BusPill
 
-USB to UART, I2C, SPI, 1-Wire and ADC, plus a frequency generator, on a Blue Pill (STM32F103C6), with a printable case and stickers.
+USB to UART, I2C, SPI, 1-Wire and ADC, plus a frequency generator and an SWD programmer, on a Blue Pill (STM32F103C6), with a printable case and stickers.
 
 ![Case](enclosure/Vorschau.png)
 
@@ -16,6 +16,7 @@ One USB serial port, two modes, chosen by the baud rate the PC opens it with:
 | I2C SCL / SDA | PB6 / PB7 | yes |
 | SPI CS / SCK / MISO / MOSI | PA15 / PB3 / PB4 / PB5 | yes, except PB5 |
 | 1-Wire | PB9 | yes |
+| SWD SWCLK / SWDIO / reset | PB3 / PB4 / PB8 | yes |
 | ADC | PA0, PA1 | **no**, 3.3 V max |
 | Frequency generator | PA0 | output, 3.3 V |
 
@@ -35,7 +36,7 @@ It starts in HiZ mode: all pins off, so you can wire things up safely. Closing t
 
 ```
 BusPill> m
-1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE
+1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE  6 SWD
 Mode> 3
 I2C> scan
  0x3C  (W 0x78, R 0x79)
@@ -47,7 +48,7 @@ STOP
 
 | Everywhere | |
 |---|---|
-| `m`, `m i2c` | choose a mode: `hiz`, `uart`, `i2c`, `spi`, `1wire` |
+| `m`, `m i2c` | choose a mode: `hiz`, `uart`, `i2c`, `spi`, `1wire`, `swd` |
 | `i`, `?` | pins and settings, help for the current mode |
 | `v` | voltage at PA0 and PA1, assuming a 3.3 V supply |
 | `a PB8`, `A PB8`, `@ PB8` | pin low, high (3.3 V), read; not for pins the mode uses, no output in HiZ |
@@ -77,8 +78,25 @@ A line with a mistake is rejected as a whole, nothing is sent. I2C addresses are
 | I2C | `scan`; `P` / `p` turns weak internal pull-ups on / off, enough for a module on short wires |
 | SPI | `{` instead of `[` also shows the bytes read while writing; `flash` shows the chip ID; `dump 0 256` reads 256 bytes from address 0 |
 | 1WIRE | `scan` lists all devices; `temp` reads all DS18B20 sensors; `P` / `p` as for I2C. Sensors need 3.3 V on their supply pin and a pull-up of about 4.7k |
+| SWD | `id`; `read 0x08000000 16` reads 16 words; `write 0x20000000 0x1234` writes words, `half` the same as two 16 bit accesses |
 
 SPI is mode 0, MSB first. I2C and SPI are bit-banged because the Arduino drivers do not fit into 32K.
+
+## SWD programmer
+
+The app programs STM32F1 chips, for example another Blue Pill, without an ST-Link: it writes a `.bin` or `.hex` and verifies it,
+erases, restarts, and removes the read protection (the chip erases its flash then; the app asks first). Only the
+pages in the file are erased. On most other Cortex-M chips it can identify the chip and read its memory, not write its flash.
+
+| BusPill | Target |
+|---|---|
+| PB3 | SWCLK |
+| PB4 | SWDIO |
+| GND | GND |
+| 3V3 | 3.3 V, only if the target has no supply of its own |
+| PB8 | reset, optional: needed if the firmware on the target switches SWD off |
+
+Writing and verifying 32 KB takes about 4 seconds.
 
 ## Windows app
 
@@ -92,10 +110,11 @@ SPI is mode 0, MSB first. I2C and SPI are bit-banged because the Arduino drivers
 - **SPI:** identify a flash chip, show it or save it to a file, free transfers
 - **UART:** terminal, AT commands, Modbus RTU master, GPS (NMEA); 1200 to 2000000 baud, 8N1, 8E1, 8O1 or 8N2
 - **1-Wire:** DS18B20, DS1822, DS18S20 (temperature curves, resolution), DS2413 (switch), DS2431, DS2433, DS28EC20 (memory)
+- **SWD:** program STM32F1 chips, see above
 - **Voltage curves** of PA0 and PA1, single pins
 
 It finds the BusPill by itself, works offline and speaks English and German. The log at the bottom shows the commands it
-sends and takes your own. It needs firmware 2.2.0 or later and the WebView2 runtime, which is part of Windows 11. While the
+sends and takes your own; click its title to fold it away. It needs firmware 2.2.0 or later (2.3.0 for SWD) and the WebView2 runtime, which is part of Windows 11. While the
 app is connected, no other program can use the port; "Disconnect" frees it. Modbus over RS485 needs a converter that
 switches direction by itself.
 
@@ -128,6 +147,9 @@ Tested on the board: UART up to 921600 baud and SPI with their pins bridged, DTR
 generator with a logic analyzer. 1-Wire is only tested against simulated sensors, its timing is measured on the board.
 Not yet tested: a real DS18B20, a real SPI flash chip, auto-reset with a real ESP32.
 
-The app is tested on the board for the generator, pins, voltages and the UART in all formats (pins bridged). Everything that needs
+SWD is tested with a Blue Pill (STM32F103C6) as the target: writing, verifying, erasing and the read protection. Not yet tested: the
+reset line, and any other chip.
+
+The app is tested on the board for the generator, pins, voltages and the UART in all formats (pins bridged). Everything else that needs
 a device on the other end is so far **only tested against simulated ones**: the OLED, all I2C sensors, 1-Wire devices, flash chips,
 Modbus, AT commands and GPS. The sensor formulas are checked with the examples of the data sheets where there are any.

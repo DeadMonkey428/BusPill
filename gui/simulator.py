@@ -4,7 +4,7 @@ import re
 import struct
 import time
 
-MODES = {"hiz": "BusPill", "uart": "UART", "i2c": "I2C", "spi": "SPI", "1wire": "1WIRE"}
+MODES = {"hiz": "BusPill", "uart": "UART", "i2c": "I2C", "spi": "SPI", "1wire": "1WIRE", "swd": "SWD"}
 FLASH = bytes((i * 7 + (i >> 8)) & 255 for i in range(65536))
 
 
@@ -19,16 +19,92 @@ ROMS = ((0x28, 0xFF, 1, 2, 3, 4, 5, 0x62), (0x28, 0xFE, 1, 2, 3, 4, 5, 0x55), (0
 def row(rom): return "".join(f" 0x{b:02X}" for b in rom)
 
 
+class Chip:
+    """An STM32F103C8 behind the SWD pins, with the rules of its flash: unlock, erase first, 16 bit writes."""
+    def __init__(self):
+        self.flash, self.ram = bytearray(FLASH), {}
+        self.keys, self.optkeys, self.awake, self.protected, self.stopped, self.resets = [], [], False, False, False, 0
+        self.cr, self.ar, self.sr, self.demcr, self.option = 0x80, 0, 0, 0, 0xA5
+        self.breaks = -1  # so many more half words are written right
+
+    def read(self, a):
+        if self.protected and a >> 12 == 0x1FFFF and a < 0x1FFFF800: return None
+        if 0x08000000 <= a < 0x08010000:
+            if self.protected: return None
+            return int.from_bytes(self.flash[a - 0x08000000:][:4], "little")
+        if 0x20000000 <= a < 0x20005000: return self.ram.get(a, 0)
+        return {0xE000ED00: 0x411FC231, 0xE0042000: 0x20036410, 0x1FFFF7E0: 0xFFFF0040, 0x4002200C: self.sr, 0x40022010: self.cr,
+                0x4002201C: 0x03FFFFFC | self.protected << 1, 0xE000EDF0: 0x01010001 | self.stopped << 17, 0xE000EDFC: self.demcr}.get(a)
+
+    def write(self, a, v, half):
+        if 0x08000000 <= a < 0x08010000:
+            for k in (0, 2):
+                i, new = a + k - 0x08000000, (v >> 8 * k & 0xFFFF).to_bytes(2, "little")
+                if not half or not self.cr & 1 or self.cr & 0x80: self.sr |= 4
+                elif self.flash[i:i + 2] != b"\xff\xff": self.sr |= 4
+                elif self.breaks: self.flash[i:i + 2], self.breaks = new, self.breaks - 1
+        elif 0x20000000 <= a < 0x20005000: self.ram[a] = v
+        elif a == 0x40022004:
+            self.keys.append(v)
+            if self.keys == [0x45670123, 0xCDEF89AB]: self.cr &= ~0x80
+            assert len(self.keys) <= 2, "keys sent twice"
+        elif a == 0x40022008:
+            self.optkeys.append(v)
+            if self.optkeys == [0x45670123, 0xCDEF89AB]: self.cr |= 0x200
+        elif a == 0x4002200C: self.sr &= ~v
+        elif a == 0x40022014: self.ar = v
+        elif a == 0x40022010:
+            if v & 0x80: self.cr, self.keys = 0x80, []; return True
+            if self.cr & 0x80: return True
+            self.cr = v & ~0x40
+            if v & 0x40 and v & 2: i = (self.ar - 0x08000000) & ~1023; self.flash[i:i + 1024] = b"\xff" * 1024
+            if v & 0x40 and v & 4: self.flash[:] = b"\xff" * 65536
+            if v & 0x40 and v & 0x20 and v & 0x200: self.option = 0xFF
+        elif a == 0x1FFFF800:
+            assert half and self.cr & 0x210 == 0x210 and self.option == 0xFF
+            self.option = v & 0xFF
+            if self.option == 0xA5 and self.protected: self.flash[:] = b"\xff" * 65536
+        elif a == 0xE000EDFC: self.demcr = v
+        elif a == 0xE000EDF0: self.stopped = bool(v & 2)
+        elif a == 0xE000ED0C:
+            assert v == 0x05FA0004
+            self.resets += 1
+            self.cr, self.keys, self.optkeys, self.sr = 0x80, [], [], 0
+            self.protected, self.stopped = self.option != 0xA5, bool(self.demcr & 1)
+        else: return False
+        return True
+
+    def run(self, word, rest):
+        if word == "id": self.awake = True; return "ID 1BA01477\n"
+        if not self.awake: return "error: no target\n"
+        numbers = [int(x, 0) for x in rest.split()]
+        if word == "read":
+            at, n, out = numbers[0], numbers[1], ""
+            while n:
+                k = min(n, 8 - (at >> 2 & 7))
+                row = [self.read(at + 4 * i) for i in range(k)]
+                if None in row: return out + "error: target refuses\n"
+                out += f"{at:08X}: " + " ".join(f"{w:08X}" for w in row) + "\n"
+                at, n = at + 4 * k, n - k
+            return out
+        if word in ("write", "half"):
+            for i, v in enumerate(numbers[1:]):
+                if not self.write(numbers[0] + 4 * i, v, word == "half"): return "error: target refuses\n"
+            return ""
+        return "unknown, ? = help\n"
+
+
 class FakePort:
     unplugged = False
 
     def __init__(self, name=""):
-        self.out, self.line = bytearray(b"\r\nBusPill 2.2.0  m = mode, ? = help\r\nBusPill> "), b""
+        self.out, self.line = bytearray(b"\r\nBusPill 2.3.0  m = mode, ? = help\r\nBusPill> "), b""
         self.mode, self.gen, self.bridge, self.weak = "hiz", "", False, False
         self.rate, self.parity, self.stopbits, self.gps = 300, "N", 1, 0
         self.registers = [215, 482, 0xFF38, 1, 0x41BC, 0, 0, 0] + [0] * 92
         self.written, self.port_bits, self.set_time = {}, 0xFF, None
         self.scratch, self.latch = {rom[1]: 0x7F for rom in ROMS}, 3
+        self.chip = Chip()
         self.sent, self.display, self.start = [], {}, time.monotonic()
 
     def check(self):
@@ -44,7 +120,7 @@ class FakePort:
         self.check()
         if self.bridge and rate < 1200:
             self.mode, self.gen, self.weak = "hiz", "", False
-            self.out += b"\r\nBusPill 2.2.0  m = mode, ? = help\r\nBusPill> "
+            self.out += b"\r\nBusPill 2.3.0  m = mode, ? = help\r\nBusPill> "
         self.rate, self.bridge = rate, rate >= 1200
         self.gps = time.monotonic() if rate == 9600 else 0  # a GPS module, until something is sent
 
@@ -119,8 +195,8 @@ class FakePort:
             self.mode, self.gen, self.weak = rest, "", False
             name = "HiZ: all pins off" if rest == "hiz" else MODES[rest]
             pins = {"hiz": "", "uart": "TX PA9  RX PA10  115200 baud 8N1\n", "i2c": "SCL PB6  SDA PB7  weak pull-ups off\n",
-                    "spi": "CS PA15  SCK PB3  MISO PB4  MOSI PB5  mode 0\n", "1wire": "Data PB9  weak pull-up off\n"}[rest]
-            return f"BusPill 2.2.0, mode {name}\n{pins}PA0 PA1  volts, 3.3 V max   PA0  generator off\n"
+                    "spi": "CS PA15  SCK PB3  MISO PB4  MOSI PB5  mode 0\n", "1wire": "Data PB9  weak pull-up off\n", "swd": "SWCLK PB3  SWDIO PB4  reset with a PB8, @ PB8\n"}[rest]
+            return f"BusPill 2.3.0, mode {name}\n{pins}PA0 PA1  volts, 3.3 V max   PA0  generator off\n"
         if word == "v":
             a0 = "generator" if self.gen else f"{1650 + 900 * math.sin(t):.0f} mV"
             return f"PA0 {a0}  PA1 {820 + 60 * math.sin(t * 3):.0f} mV\n"
@@ -131,6 +207,7 @@ class FakePort:
         if word == "g": self.gen = ""; return ""
         if word in "aA" and self.mode == "hiz": return "pins are off in HiZ, choose a mode with m\n"
         if word in ("a", "A", "@"): return "1\n" if word == "A" else "0\n"
+        if self.mode == "swd": return self.chip.run(word, rest)
         if word in ("p", "P"): self.weak = word == "P"; return ""
         if word == "baud": return ""
         if word == "bridge":

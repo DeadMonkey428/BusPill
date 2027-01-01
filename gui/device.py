@@ -7,8 +7,8 @@ from collections import deque
 import serial
 from serial.tools import list_ports
 
-MODES = ("HiZ", "UART", "I2C", "SPI", "1WIRE")
-PROMPT = re.compile(rb"(?:^|\n)(BusPill|UART|I2C|SPI|1WIRE|Mode)> $")
+MODES = ("HiZ", "UART", "I2C", "SPI", "1WIRE", "SWD")
+PROMPT = re.compile(rb"(?:^|\n)(BusPill|UART|I2C|SPI|1WIRE|SWD|Mode)> $")
 MAX_LINE = 190  # the firmware takes 199 characters
 
 
@@ -237,7 +237,7 @@ class Device:
             raise BusPillError("device", bad.group(0))
         return text
 
-    def ensure(self, mode):
+    def ensure(self, mode, job=False):
         """Changes the mode if needed and brings back generator and pull-ups, which a change switches off."""
         with self._lock:
             self.standby = False
@@ -248,11 +248,11 @@ class Device:
                 if self.mode == mode:
                     return
             generator = self.generator
-            self.checked("m " + mode.lower())
+            self.checked("m " + mode.lower(), job=job)
             if self.weak.get(mode):
-                self.command("P")
+                self.command("P", job=job)
             if generator:
-                self.checked(generator["command"])
+                self.checked(generator["command"], job=job)
 
     def stop(self):
         """Ctrl+C for a running command, from another thread."""
@@ -383,22 +383,34 @@ class Device:
         if not (0 <= address and 0 < count and address + count <= 0x1000000):
             raise BusPillError("range")
         self.ensure("SPI")
-        job = self.job = {"done": 0, "total": count, "cancel": False}
+
+        def work(job):
+            with open(path, "wb") as f:
+                while job["done"] < count:
+                    if job["cancel"]:
+                        raise BusPillError("stopped")
+                    n = min(4096, count - job["done"])
+                    f.write(self.spi_read(address + job["done"], n, job=True))
+                    job["done"] += n
+        self.start_job("spi_read", count, work, path=path)
+
+    def start_job(self, kind, total, work, **about):
+        """Runs work(job) in the background. Progress is in self.job, the end in self.job_result."""
+        with self._lock:
+            if self.job:
+                raise BusPillError("busy")
+            job = self.job = {"kind": kind, "done": 0, "total": total, "cancel": False, "phase": ""}
 
         def run():
-            result = {"path": path}
+            result = {"kind": kind, **about}
             try:
-                with open(path, "wb") as f:
-                    while job["done"] < count:
-                        if job["cancel"]:
-                            raise BusPillError("stopped")
-                        n = min(4096, count - job["done"])
-                        f.write(self.spi_read(address + job["done"], n, job=True))
-                        job["done"] += n
+                work(job)
             except BusPillError as e:
                 result |= {"error": e.code, "detail": e.detail}
             except OSError as e:
                 result |= {"error": "file", "detail": str(e)}
+            except Exception as e:  # a bug must not block the app for good
+                result |= {"error": "device", "detail": repr(e)}
             self.job_result = result | {"done": job["done"]}
             self.job = None
         threading.Thread(target=run, daemon=True).start()

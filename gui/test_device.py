@@ -5,6 +5,7 @@ import time
 
 import modbus
 import sensors
+import swd
 from device import BusPillError, Device, parse_bytes
 from simulator import FLASH, FakePort
 
@@ -35,7 +36,7 @@ def opener(name):
     return ports[-1]
 d = Device(lambda: list(plugged), opener)
 wait(lambda: d.status == "connected")
-assert d.version == "2.2.0" and d.mode == "HiZ"
+assert d.version == "2.3.0" and d.mode == "HiZ"
 
 # generator starts from HiZ and survives a mode change, pull-ups come back too
 assert d.generate(1000, "sine") == {"command": "G 1000 sine", "hz": 1000.0, "shape": "sine"}
@@ -153,6 +154,51 @@ assert sensors.resolution(d, devices[0]["id"]) == 12
 assert sensors.switch(d, devices[2]["id"], [True, False]) == {"pins": [0, 1], "on": [True, False]}
 assert sensors.memory(d, devices[3]["id"]) == list(range(128))
 fails("other_chip", sensors.memory, d, devices[0]["id"])
+d.all_off()
+
+# SWD
+def job(f, *args):
+    f(d, *args)
+    wait(lambda: d.job is None, 30)
+    return d.job_result
+chip = ports[-1].chip
+info = swd.Swd(d).info()
+assert (info["port"], info["core"], info["name"], info["flash"]["size"]) == ("1BA01477", "Cortex-M3", "STM32F103x8/xB", 65536)
+assert not chip.resets and not chip.stopped  # looking does not disturb the program
+assert swd.Swd(d).read(0x08000003, 6) == FLASH[3:9]
+out = os.path.join(os.path.dirname(path), "out.bin")
+assert "error" not in job(swd.read_file, 0x08000000, 65536, out) and open(out, "rb").read() == FLASH
+firmware = bytes((i * 31 + 5) & 255 for i in range(5001))
+open(out, "wb").write(firmware)
+assert "error" not in job(swd.write_file, out)
+assert chip.flash[:5001] == firmware and chip.flash[5001:5120] == b"\xff" * 119 and chip.flash[5120:] == FLASH[5120:]  # other pages untouched
+assert not chip.stopped and chip.cr == 0x80  # runs again, flash locked
+def record(kind, address, data):
+    r = bytes([len(data), address >> 8, address & 255, kind]) + data
+    return ":" + (r + bytes([-sum(r) & 255])).hex() + "\n"
+hexfile = out[:-3] + "hex"
+open(hexfile, "w").write(record(4, 0, b"\x08\x00") + record(0, 0x2000, b"Hello") + record(0, 0x2005, b"World") + record(0, 0x8001, b"x") + record(1, 0, b""))
+assert swd.load_file(hexfile) == {0x08002000: b"HelloWorld", 0x08008001: b"x"}
+d.command("m hiz")  # the job itself has to change the mode
+assert "error" not in job(swd.write_file, hexfile) and chip.flash[0x2000:0x200B] == b"HelloWorld\xff" and chip.flash[0x8001] == 120
+broken = open(hexfile).read().replace("48656c", "48656d")
+open(hexfile, "w").write(broken)
+fails("file_format", swd.load_file, hexfile)  # wrong check sum
+open(out, "wb").write(b"x" * 65537)
+assert job(swd.write_file, out)["error"] == "too_big"
+open(out, "wb").write(firmware)
+chip.breaks = 700
+assert job(swd.write_file, out)["error"] == "verify"
+chip.breaks = -1
+chip.flash[0] = 0
+swd.erase(d)
+assert chip.flash == b"\xff" * 65536
+chip.option, chip.protected = 0, True
+assert swd.Swd(d).info()["protected"] and job(swd.write_file, out)["error"] == "protected"
+swd.unprotect(d)
+assert not chip.protected and "error" not in job(swd.write_file, out)
+chip.awake = False
+fails("swd", swd.Swd(d).word, 0x20000000)
 d.all_off()
 
 # unplug and plug in again

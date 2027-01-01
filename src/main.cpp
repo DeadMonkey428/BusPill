@@ -5,6 +5,8 @@
 // see tools.h. A bridge started there ends with Ctrl+X or on closing the port.
 static const uint32_t MIN_BAUD = 1200;
 
+static const int SWD_WAIT = 2;  // loops per half clock; raise it for long wires
+
 // Core bug: with the USB receive queue full, the core re-arms the endpoint with a
 // null buffer, and the next packet crashes the chip. Doing nothing leaves the endpoint
 // in NAK, so the PC waits; the next Serial.read()/readBytes() re-arms it properly.
@@ -144,6 +146,36 @@ static void owLine(bool high, bool pullup) {
   // input with pull-up (8) or open drain output (7)
   GPIOB->CRH = (GPIOB->CRH & ~0xF0u) | (high && pullup ? 0x80u : 0x70u);
 }
+// SWD: both sides change the line while the clock is low or falling and read it before it rises.
+static void swdClock() {
+  GPIOB->BRR = 1u << 3;
+  for (int i = 0; i < SWD_WAIT; i++) __NOP();
+}
+static void swdRise() {
+  GPIOB->BSRR = 1u << 3;
+  for (int i = 0; i < SWD_WAIT; i++) __NOP();
+}
+static void swdDrive(bool on) {  // PB4: output 50 MHz or input with pull-up
+  GPIOB->BSRR = 1u << 4;
+  GPIOB->CRL = (GPIOB->CRL & ~0xF0000u) | (on ? 0x30000u : 0x80000u);
+}
+static void swdOut(uint32_t v, int bits) {
+  for (; bits--; v >>= 1) {
+    GPIOB->BSRR = v & 1 ? 1u << 4 : 1u << 20;
+    swdClock();
+    swdRise();
+  }
+}
+static uint32_t swdIn(int bits) {
+  uint32_t v = 0;
+  for (int i = 0; i < bits; i++) {
+    swdClock();
+    if (GPIOB->IDR & 1u << 4) v |= 1u << i % 32;
+    swdRise();
+  }
+  return v;
+}
+
 static void waveStart(uint32_t prescaler, uint32_t period, const uint8_t *table, uint32_t steps) {
   pwmStart(1, 256, table[0]);
   // Each overflow of TIM3 lets DMA channel 3 copy the next table entry into TIM2's pulse width.

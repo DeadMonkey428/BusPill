@@ -12,6 +12,7 @@ import webview
 
 import modbus
 import sensors
+import swd
 from device import BusPillError, Device, parse_bytes
 
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))  # _MEIPASS: inside the exe
@@ -46,7 +47,7 @@ class Api:  # pywebview offers the public methods to the page
                 "generator": d.generator, "pins": d.pins, "weak": d.weak,
                 "log": [e for e in list(d.log) if e[0] > log_seen],
                 "uart": base64.b64encode(uart).decode(), "uartCount": uart_seen + len(uart) if new > 0 else d.uart_count,
-                "job": job and {"done": job["done"], "total": job["total"]}, "jobResult": None if job else result}
+                "job": job and {k: job[k] for k in ("kind", "done", "total", "phase")}, "jobResult": None if job else result}
 
     @answer
     def connect(self, on): self._d.set_auto(on)
@@ -106,6 +107,41 @@ class Api:  # pywebview offers the public methods to the page
             return False
         self._d.save_flash(int(address), int(count), path if isinstance(path, str) else path[0])
         return True
+
+    @answer
+    def swd_info(self):
+        with self._d._lock:
+            return swd.Swd(self._d).info()
+
+    @answer
+    def swd_choose(self):
+        path = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=("Firmware (*.bin;*.hex)", "*.* (*.*)"))
+        return swd.file_info(path if isinstance(path, str) else path[0]) if path else None
+
+    @answer
+    def swd_write(self, path): swd.write_file(self._d, path)
+
+    @answer
+    def swd_read(self, address, count):
+        with self._d._lock:
+            target = swd.Swd(self._d)
+            target.connect()
+            return list(target.read(int(address), int(count)))
+
+    @answer
+    def swd_save(self, address, count):
+        path = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename="firmware.bin")
+        if not path:
+            return False
+        swd.read_file(self._d, int(address), int(count), path if isinstance(path, str) else path[0])
+        return True
+
+    @answer
+    def swd_erase(self): swd.erase(self._d)
+    @answer
+    def swd_unprotect(self): swd.unprotect(self._d)
+    @answer
+    def swd_restart(self): swd.restart(self._d)
 
     @answer
     def one_wire(self, temperatures): return self._d.one_wire(temperatures)

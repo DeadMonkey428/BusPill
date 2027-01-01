@@ -1,14 +1,15 @@
-// Command mode: a Bus Pirate style prompt for UART, I2C, SPI and 1-Wire (see README.md).
+// Command mode: a Bus Pirate style prompt for UART, I2C, SPI, 1-Wire and SWD (see README.md).
 // Buses are bit-banged on purpose: Wire + SPI do not fit into the C6's 32K flash.
 #pragma once
 #include <Arduino.h>
 #include <string.h>
 
-#define VERSION "2.2.0"
+#define VERSION "2.3.0"
 
 static const uint8_t SCL_PIN = PB6, SDA_PIN = PB7;
 static const uint8_t CS_PIN = PA15, SCK_PIN = PB3, MISO_PIN = PB4, MOSI_PIN = PB5;
 static const uint8_t OW_PIN = PB9;
+static const uint8_t SWCLK_PIN = PB3, SWDIO_PIN = PB4;
 
 // Hardware access, in main.cpp (simulated in the PC test)
 static void uartBegin(uint32_t baud);
@@ -21,9 +22,12 @@ static void pwmStart(uint32_t prescaler, uint32_t period, uint32_t high);  // PA
 static void waveStart(uint32_t prescaler, uint32_t period, const uint8_t *table, uint32_t steps);
 static void pwmStop();  // also releases the pin
 static void owLine(bool high, bool pullup);  // PB9, open drain; pinMode() is too slow for 1-Wire
+static void swdDrive(bool on);  // SWDIO: output or input
+static void swdOut(uint32_t v, int bits);  // lowest bit first, with one clock each
+static uint32_t swdIn(int bits);
 
-enum Mode : uint8_t { HIZ, UART, I2C, SPI_BUS, ONEWIRE };
-static const char *const MODE_NAME[] = {"HiZ", "UART", "I2C", "SPI", "1WIRE"};
+enum Mode : uint8_t { HIZ, UART, I2C, SPI_BUS, ONEWIRE, SWD_BUS };
+static const char *const MODE_NAME[] = {"HiZ", "UART", "I2C", "SPI", "1WIRE", "SWD"};
 static Mode mode;
 static uint32_t uartBaud = 115200;
 static uint32_t menuBaud;  // set by "bridge": bridge at this rate until Ctrl+X
@@ -35,6 +39,7 @@ static bool putDigits(uint8_t b) {  // false = PC stopped reading
   char s[2] = {d[b >> 4], d[b & 15]};
   return Serial.write((const uint8_t *)s, 2) == 2;
 }
+static void putWord(uint32_t v) { for (int i = 24; i >= 0; i -= 8) putDigits(v >> i); }
 static bool putHex(uint8_t b) { put(" 0x"); return putDigits(b); }
 // Ctrl+C stops long commands; other input stays queued as the next command.
 static bool stopped() {
@@ -196,6 +201,7 @@ static void setMode(Mode m) {
     digitalWrite(SCK_PIN, LOW);
     for (uint8_t p : {CS_PIN, SCK_PIN, MOSI_PIN}) pinMode(p, OUTPUT);
   }
+  if (m == SWD_BUS) for (uint8_t p : {SWCLK_PIN, SWDIO_PIN}) { digitalWrite(p, HIGH); pinMode(p, OUTPUT); }
 }
 static void toolsRelease() { setMode(HIZ); }
 
@@ -391,18 +397,20 @@ static void cmdInfo() {
       put(weakPullups ? "on" : "off");
       break;
   }
+  if (mode == SWD_BUS) put("\r\nSWCLK PB3  SWDIO PB4  reset with a PB8, @ PB8");
   put("\r\nPA0 PA1  volts, 3.3 V max   PA0  generator ");
   if (pwmTicks) putRate(); else put("off");
   newline();
 }
 
 static void cmdHelp() {
-  put("m [name]  mode: hiz uart i2c spi 1wire\r\n"
+  put("m [name]  mode: hiz uart i2c spi 1wire swd\r\n"
       "i  info and pins     v  volts at PA0 PA1\r\n"
       "a PB8 / A PB8 / @ PB8  pin low / high / read\r\n"
       "G <Hz> [duty %]  square wave on PA0   g  off\r\n"
       "G <Hz> sine | tri | saw  same pin, needs a filter: 1k and 33 nF\r\n");
   if (mode == HIZ) return;
+  if (mode == SWD_BUS) return put("id  connect     read <address> <words>\r\nwrite | half <address> <word> ...  32 or 2 x 16 bit\r\n");
   put("[ ]  start, stop     r:5  read 5\r\n"
       "0x1F 31 0b101 \"text\"  write     0x55:3  repeat\r\n"
       "d:10 D:10  wait us, ms     Ctrl+C  stop\r\n");
@@ -562,6 +570,104 @@ static void cmdDump(uint32_t address, uint32_t count) {
   newline();
 }
 
+// --- SWD: words in the memory of an ARM Cortex-M; what they mean is up to the PC ---
+enum { DP = 0, AP = 1, RD = 2 };  // register address (0, 4, 8, 12) is added
+static uint8_t swdAck;  // 1 = ok, 2 = wait, 4 = fault, 7 = nobody there, 0 = parity error
+
+static bool parity(uint32_t v) { bool p = false; for (; v; v &= v - 1) p = !p; return p; }
+
+static bool swd(uint8_t reg, uint32_t *data) {
+  uint8_t ask = reg & 15;  // APnDP, RnW, A2, A3: same order as on the wire
+  for (uint32_t start = millis();;) {
+    swdOut(0x81 | ask << 1 | parity(ask) << 5, 8);
+    swdDrive(false);
+    swdIn(1);  // turnaround
+    swdAck = swdIn(3);
+    if (swdAck == 1) break;
+    if (swdAck != 2 && swdAck != 4) swdIn(33);  // out of step: let a data phase pass
+    swdIn(1);
+    swdDrive(true);
+    if (swdAck != 2 && swdAck != 4) swdAck = 7;
+    if (swdAck != 2 || millis() - start > 100) return false;
+  }
+  if (reg & RD) {
+    uint32_t v = swdIn(32);
+    bool good = swdIn(1) == parity(v);
+    swdIn(1);
+    swdDrive(true);
+    if (data) *data = v;
+    if (!good) swdAck = 0;
+    return good;
+  }
+  swdIn(1);
+  swdDrive(true);
+  swdOut(*data, 32);
+  swdOut(parity(*data), 1);
+  return true;
+}
+static bool swdWrite(uint8_t reg, uint32_t v) { return swd(reg, &v); }
+
+static void swdEnd(bool ok) {
+  if (!ok) {
+    uint8_t why = swdAck;
+    swdWrite(DP | 0, 0x1E);  // clears the error flags
+    put(why == 2 ? "error: target is busy" : why == 4 ? "error: target refuses" : why == 7 ? "error: no target" : "error: bad parity, check wires");
+    newline();
+  }
+  swdOut(0, 8);  // lets the last access finish
+}
+
+static void cmdSwdId() {
+  uint32_t id, v = 0;
+  swdOut(~0u, 32); swdOut(~0u, 28);  // line reset, JTAG to SWD, line reset
+  swdOut(0xE79E, 16);
+  swdOut(~0u, 32); swdOut(~0u, 28);
+  swdOut(0, 8);
+  bool ok = swd(DP | RD | 0, &id) && swdWrite(DP | 0, 0x1E) && swdWrite(DP | 8, 0) && swdWrite(DP | 4, 0x50000000);
+  for (uint32_t t = millis(); ok && (v >> 28 & 0xA) != 0xA && millis() - t < 100;) ok = swd(DP | RD | 4, &v);  // power-up
+  if (ok) { put("ID "); putWord(id); newline(); }
+  swdEnd(ok);
+}
+
+static bool swdAt(uint32_t address, bool half) {
+  return swdWrite(AP | 0, half ? 0x23000051 : 0x23000052) && swdWrite(AP | 4, address);
+}
+
+static void cmdSwdRead(uint32_t address, uint32_t count) {
+  bool ok = true;
+  while (count && ok) {
+    if (stopped()) { put("stopped\r\n"); break; }
+    uint32_t data[8], n = 8 - (address >> 2 & 7);  // up to the next multiple of 32, the counter of the chip wraps at 1K
+    if (n > count) n = count;
+    ok = swdAt(address, false) && swd(AP | RD | 12, nullptr);  // each read returns the value of the one before
+    for (uint32_t i = 0; i < n && ok; i++) ok = swd(i < n - 1 ? AP | RD | 12 : DP | RD | 12, &data[i]);
+    if (!ok) break;
+    putWord(address);
+    put(":");
+    for (uint32_t i = 0; i < n; i++) { put(" "); putWord(data[i]); }
+    newline();
+    address += 4 * n;
+    count -= n;
+  }
+  swdEnd(ok);
+}
+
+// half: as two 16 bit accesses, which the flash of an STM32F1 needs
+static void cmdSwdWrite(const char *s, bool half) {
+  uint32_t address, v;
+  const char *a = s;
+  bool good = argument(a, ~0u, &address) && !(address & 3) && !atEnd(a);
+  for (const char *c = a; good && !atEnd(c);) good = argument(c, ~0u, &v);
+  if (!good) return put("write <address> <word> ...   half: same, 16 bit at a time\r\n");
+  bool ok = swdAt(address, half);
+  for (; ok && !atEnd(a); address += 4) {
+    argument(a, ~0u, &v);
+    if (!(address & 0x3FF)) ok = swdWrite(AP | 4, address);
+    ok = ok && swdWrite(AP | 12, v) && (!half || swdWrite(AP | 12, v));  // the upper half is taken from the upper bits
+  }
+  swdEnd(ok && swd(DP | RD | 12, nullptr));  // waits for the last one
+}
+
 static void cmdPin(char op, const char *s) {
   while (*s == ' ') s++;
   const Pin *found = nullptr;
@@ -575,7 +681,7 @@ static void cmdPin(char op, const char *s) {
   if (!found) return put("pins: PA0 PA1 PA9 PA10 PA15 PB3-PB9\r\n");
   if (pwmTicks && found->pin == PA0) return put("pin is used by the generator, g = off\r\n");
   if (op != '@' && mode == HIZ) return put("pins are off in HiZ, choose a mode with m\r\n");
-  if (found->owner != HIZ && found->owner == mode) {
+  if (mode == SWD_BUS ? found->pin == SWCLK_PIN || found->pin == SWDIO_PIN : found->owner != HIZ && found->owner == mode) {
     if (op != '@') return put("pin is used by this mode\r\n");
   } else if (op == '@') pinMode(found->pin, INPUT);
   else {
@@ -589,7 +695,7 @@ static bool choosing;  // the next line answers the mode menu
 
 static bool chooseMode(const char *s) {
   while (*s == ' ') s++;
-  for (int m = HIZ; m <= ONEWIRE; m++) {
+  for (int m = HIZ; m <= SWD_BUS; m++) {
     const char *name = MODE_NAME[m], *c = s;
     while (*name && (*c | 32) == (*name | 32)) { name++; c++; }
     if (*name) { c = s; if (*c == '1' + m) c++; else continue; }
@@ -618,8 +724,8 @@ static void runCommand(const char *s) {
   }
   if (!*s) return;
   if ((a = word(s, "m"))) {
-    if (!atEnd(a)) { if (!chooseMode(a)) put("modes: hiz uart i2c spi 1wire\r\n"); return; }
-    put("1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE\r\n");
+    if (!atEnd(a)) { if (!chooseMode(a)) put("modes: hiz uart i2c spi 1wire swd\r\n"); return; }
+    put("1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE  6 SWD\r\n");
     choosing = true;
     return;
   }
@@ -662,6 +768,16 @@ static void runCommand(const char *s) {
         return put("dump <address> <count>\r\n");
       return cmdDump(x, y);
     }
+  }
+  if (mode == SWD_BUS) {
+    if ((a = word(s, "id")) && atEnd(a)) return cmdSwdId();
+    if ((a = word(s, "write"))) return cmdSwdWrite(a, false);
+    if ((a = word(s, "half"))) return cmdSwdWrite(a, true);
+    if ((a = word(s, "read"))) {
+      if (!argument(a, ~0u, &x) || x & 3 || !argument(a, 0x100000, &y) || !y || !atEnd(a)) return put("read <address> <words>\r\n");
+      return cmdSwdRead(x, y);
+    }
+    return put("unknown, ? = help\r\n");
   }
   if (mode == HIZ) return put("unknown, or choose a mode first: m, ? = help\r\n");
   const char *wrong = transaction(s, false);

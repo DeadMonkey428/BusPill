@@ -145,6 +145,74 @@ static uint8_t wave[128]; static uint32_t waveSteps;
 static void waveStart(uint32_t p, uint32_t n, const uint8_t *t, uint32_t steps) { pwmPsc = p; pwmPeriod = n; waveSteps = steps; memcpy(wave, t, steps); }
 static void pwmStop() { pwmPsc = 0; }
 
+// SWD target, one step per clock: a Cortex-M with 4K of RAM at 0x20000000
+static struct Target {
+  bool present = true, drive = true, awake = false, collision = false, powered = false, sticky = false, half = false, badParity = false;
+  int ones = 0, n = 0, waits = 0, halves = 0; uint32_t history = 0, in = 0, out = 0, tar = 0, buffer = 0, ram[1024] = {};
+  enum { IDLE, ASK, TURN, ACK, READ, WRITE, BACK } st = IDLE;
+  uint8_t ask = 0, ack = 0;
+  uint32_t *at() { if (tar >> 12 != 0x20000) { sticky = true; return nullptr; } return &ram[(tar & 0xFFF) / 4]; }
+  void next() { tar = (tar & ~0x3FFu) | ((tar + (half ? 2 : 4)) & 0x3FF); }  // wraps at 1K like the real one
+  uint32_t load() {
+    int reg = (ask >> 3 & 3) * 4;
+    if (!(ask >> 1 & 1)) return reg == 0 ? 0x1BA01477 : reg == 4 ? (powered ? 0xF0000000 : 0) : reg == 12 ? buffer : 0;
+    uint32_t was = buffer;
+    if (reg == 12) { if (uint32_t *p = at()) buffer = *p; next(); }
+    return was;
+  }
+  void store(uint32_t v) {
+    int reg = (ask >> 3 & 3) * 4;
+    if (!(ask >> 1 & 1)) { if (reg == 0 && v & 0x1E) sticky = false; if (reg == 4) powered = v >> 28 == 5; return; }
+    if (reg == 0) half = (v & 7) == 1;
+    if (reg == 4) tar = v;
+    if (reg != 12) return;
+    if (uint32_t *p = at()) { uint32_t m = !half ? ~0u : tar & 2 ? 0xFFFF0000 : 0xFFFF; *p = (*p & ~m) | (v & m); halves += half; }
+    next();
+  }
+  bool clock(bool bit) {  // returns the level of the line
+    if (!present) return true;
+    if (drive) { history = history >> 1 | (uint32_t)bit << 31; if (bit) ones++; else { if (ones >= 50 && awake) { st = IDLE; n = 0; } ones = 0; } }
+    if (history >> 16 == 0xE79E) { awake = true; st = IDLE; return bit; }
+    if (!awake || ones >= 50) return bit;
+    switch (st) {
+      case IDLE: if (drive && bit) { st = ASK; in = 1; n = 1; } return bit;
+      case ASK:
+        in |= (uint32_t)bit << n;
+        if (++n == 8) { ask = in; n = 0; st = (ask & 0xC0) == 0x80 && parity(ask >> 1 & 15) == (ask >> 5 & 1) ? TURN : IDLE; }
+        return bit;
+      case TURN:
+        if (drive) collision = true;
+        st = ACK; n = 0;
+        ack = sticky && ask >> 1 != 0 && (ask & 0x1F) != 1 ? 4 : waits ? waits--, 2 : 1;
+        return true;
+      case ACK: {
+        if (drive) collision = true;
+        bool b = ack >> n & 1;
+        if (++n == 3) { n = 0; in = 0; if (ack != 1) st = BACK; else if (ask >> 2 & 1) { out = load(); st = READ; } else st = WRITE, n = -1; }
+        return b;
+      }
+      case READ: {
+        if (drive) collision = true;
+        bool b = n < 32 ? out >> n & 1 : parity(out) != badParity;
+        if (++n == 33) st = BACK;
+        return b;
+      }
+      case WRITE:
+        if (n < 0) { if (drive) collision = true; n++; return true; }
+        if (!drive) collision = true;
+        if (n < 32) in |= (uint32_t)bit << n;
+        else { if (bit != parity(in)) collision = true; store(in); st = IDLE; }
+        n++;
+        return bit;
+      case BACK: if (drive) collision = true; st = IDLE; return true;
+    }
+    return bit;
+  }
+} target;
+static void swdDrive(bool on) { target.drive = on; }
+static void swdOut(uint32_t v, int bits) { for (; bits--; v >>= 1) target.clock(v & 1); }
+static uint32_t swdIn(int bits) { uint32_t v = 0; for (int i = 0; i < bits; i++) if (target.clock(true)) v |= 1u << i % 32; return v; }
+
 static int failed;
 static void report(bool ok, const std::string &what, const std::string &want) {
   printf("%s  %.60s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -185,10 +253,10 @@ int main() {
   check("A PB8", "pins are off in HiZ...", H);
   check("m hiz", "BusPill " VERSION ", mode HiZ: all pins off\r\n...", H);
   expect(released(), "  m hiz stops it");
-  check("m", "1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE\r\n", "Mode> ");
+  check("m", "1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE  6 SWD\r\n", "Mode> ");
   check("9", "unchanged\r\n", H);
   check("m xyz", "modes: ...", H);
-  check("m", "1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE\r\n", "Mode> ");
+  check("m", "1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE  6 SWD\r\n", "Mode> ");
   check("3", "BusPill " VERSION ", mode I2C...", I);
 
   check("scan", " 0x48  (W 0x90, R 0x91)\r\n", I);
@@ -328,6 +396,36 @@ int main() {
   Serial.in = "bridge\rabc"; toolsPoll();
   expect(menuBaud == 9600 && Serial.in == "abc", "bridge, rest of the input belongs to it");
   menuBaud = 0;
+  const char *D = "SWD> ";
+  check("m swd", "BusPill " VERSION ", mode SWD...", D);
+  check("A PB3", "pin is used by this mode\r\n", D);
+  check("a PB8", "0\r\n", D);
+  check("read 0x20000000 1", "error: no target\r\n", D);  // not woken up yet
+  check("id", "ID 1BA01477\r\n", D);
+  check("write 0x20000000 0x12345678 0xFFFFFFFF 0 1", "", D);
+  check("read 0x20000000 4", "20000000: 12345678 FFFFFFFF 00000000 00000001\r\n", D);
+  check("half 0x20000010 0xDEADBEEF 0x5AA5", "", D);
+  expect(target.halves == 4, "  four accesses of 16 bits");
+  check("read 0x2000000C 9", "2000000C: 00000001 DEADBEEF 00005AA5 00000000 00000000\r\n20000020: 00000000 00000000 00000000 00000000\r\n", D);
+  check("write 0x200003FC 0x11 0x22 0x33", "", D);  // over the 1K limit of the address counter
+  check("read 0x200003FC 3", "200003FC: 00000011\r\n20000400: 00000022 00000033\r\n", D);
+  target.waits = 20;
+  check("read 0x20000000 1", "20000000: 12345678\r\n", D);
+  target.waits = 1 << 30;
+  check("write 0x20000000 1", "error: target is busy\r\n", D);
+  target.waits = 0;
+  check("read 0x20000000 1", "20000000: 12345678\r\n", D);
+  check("write 0x30000000 1", "error: target refuses\r\n", D);
+  check("read 0x20000000 1", "20000000: 12345678\r\n", D);  // works again
+  check("read 0x30000000 1", "error: target refuses\r\n", D);
+  target.badParity = true;
+  check("read 0x20000000 1", "error: bad parity, check wires\r\n", D);
+  target.badParity = false;
+  for (const char *bad : {"read 0x20000001 1", "read 0x20000000", "read 0x20000000 0"}) check(bad, "read <address> <words>\r\n", D);
+  for (const char *bad : {"write", "write 0x20000000", "write 0x20000002 1", "half 0x20000000 1 x", "write 0 0x100000000"}) check(bad, "write <address>...", D);
+  target.present = false;
+  check("id", "error: no target\r\n", D);
+  expect(!target.collision, "never both sides drive SWDIO, all parities right");
   check("m hiz", "BusPill " VERSION ", mode HiZ...", H);
   expect(released(), "HiZ releases all pins");
   printf(failed ? "%d FAILED\n" : "all passed\n", failed);

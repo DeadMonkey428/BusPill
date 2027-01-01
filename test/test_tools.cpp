@@ -180,6 +180,11 @@ int main() {
   check("[0x90]", "unknown...", H);
   check("A PB8", "pins are off in HiZ...", H);
   check("@ PB8", "0\r\n", H);
+  check("G 1000", "1000.00 Hz on PA0\r\n", H);  // the generator is the one output allowed in HiZ
+  check("i", "BusPill " VERSION ", mode HiZ: all pins off but PA0\r\n...", H);
+  check("A PB8", "pins are off in HiZ...", H);
+  check("m hiz", "BusPill " VERSION ", mode HiZ: all pins off\r\n...", H);
+  expect(released(), "  m hiz stops it");
   check("m", "1 HiZ  2 UART  3 I2C  4 SPI  5 1WIRE\r\n", "Mode> ");
   check("9", "unchanged\r\n", H);
   check("m xyz", "modes: ...", H);

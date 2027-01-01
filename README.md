@@ -55,7 +55,7 @@ STOP
 | `G 1000 sine`, `tri`, `saw` | sine, triangle or sawtooth, 1 Hz to 10 kHz, see below |
 | arrow up, Ctrl+C | previous line, stop a long command |
 
-The generator works in any mode but HiZ and shows the frequency really set; the chip's internal clock can be off by about 1 %.
+The generator works in every mode, also in HiZ, and shows the frequency really set; the chip's internal clock can be off by about 1 %.
 Sine, triangle and sawtooth come as 187.5 kHz PWM with 8 bit resolution, 0 to 3.3 V. To get a smooth voltage, add a
 filter: 1k from PA0 to your output and 33 nF from there to GND. It starts to weaken signals above about 2 kHz; use 10 nF
 for higher frequencies. Above 1.5 kHz the curve gets coarser, down to 16 steps at 10 kHz.
@@ -80,6 +80,35 @@ A line with a mistake is rejected as a whole, nothing is sent. I2C addresses are
 
 SPI is mode 0, MSB first. I2C and SPI are bit-banged because the Arduino drivers do not fit into 32K.
 
+## Windows app
+
+![Windows app](gui/screenshot.png)
+
+`BusPill.exe` from the [releases](https://github.com/DeadMonkey428/BusPill/releases) controls everything with the mouse:
+
+- **Generator** with preview; change the frequency while it runs
+- **I2C:** scanner, text on an OLED, free transfers, and readings with curves from BME280/BMP280, SHT3x, SHT4x, AHT20, LM75/TMP102,
+  BH1750, INA219, INA226, ADS1115, DS3231, DS1307, MPU-6050 and PCF8574
+- **SPI:** identify a flash chip, show it or save it to a file, free transfers
+- **UART:** terminal, AT commands, Modbus RTU master, GPS (NMEA); 1200 to 2000000 baud, 8N1, 8E1, 8O1 or 8N2
+- **1-Wire:** DS18B20, DS1822, DS18S20 (temperature curves, resolution), DS2413 (switch), DS2431, DS2433, DS28EC20 (memory)
+- **Voltage curves** of PA0 and PA1, single pins
+
+It finds the BusPill by itself, works offline and speaks English and German. The log at the bottom shows the commands it
+sends and takes your own. It needs firmware 2.2.0 or later and the WebView2 runtime, which is part of Windows 11. While the
+app is connected, no other program can use the port; "Disconnect" frees it. Modbus over RS485 needs a converter that
+switches direction by itself.
+
+From source (Python 3.12), in `gui/`:
+
+```
+pip install -r requirements.txt
+python buspill.py            # or: python buspill.py --demo, without hardware
+python test_device.py        # tests against a simulated BusPill
+pip install pyinstaller==6.22.3
+pyinstaller --onefile --windowed --name BusPill --icon buspill.ico --add-data "index.html;." buspill.py
+```
+
 ## Enclosure
 
 `enclosure/`: print-ready STLs (no supports) and the SolidCraft source. Hook the lid in at the USB end, fold it down,
@@ -98,3 +127,7 @@ The command prompt has a PC test with simulated chips: see the top of `test/test
 Tested on the board: UART up to 921600 baud and SPI with their pins bridged, DTR/RTS, I2C with an SSD1306 display, and the
 generator with a logic analyzer. 1-Wire is only tested against simulated sensors, its timing is measured on the board.
 Not yet tested: a real DS18B20, a real SPI flash chip, auto-reset with a real ESP32.
+
+The app is tested on the board for the generator, pins, voltages and the UART in all formats (pins bridged). Everything that needs
+a device on the other end is so far **only tested against simulated ones**: the OLED, all I2C sensors, 1-Wire devices, flash chips,
+Modbus, AT commands and GPS. The sensor formulas are checked with the examples of the data sheets where there are any.

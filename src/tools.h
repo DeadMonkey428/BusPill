@@ -4,7 +4,7 @@
 #include <Arduino.h>
 #include <string.h>
 
-#define VERSION "2.1.0"
+#define VERSION "2.2.0"
 
 static const uint8_t SCL_PIN = PB6, SDA_PIN = PB7;
 static const uint8_t CS_PIN = PA15, SCK_PIN = PB3, MISO_PIN = PB4, MOSI_PIN = PB5;
@@ -375,7 +375,7 @@ static void cmdInfo() {
   put("BusPill " VERSION ", mode ");
   put(MODE_NAME[mode]);
   switch (mode) {
-    case HIZ: put(": all pins off"); break;
+    case HIZ: put(pwmTicks ? ": all pins off but PA0" : ": all pins off"); break;
     case UART:
       put("\r\nTX PA9  RX PA10  ");
       Serial.print(uartBaud);
@@ -512,7 +512,6 @@ static bool cmdWave(const char *s, uint32_t hz) {
 static void cmdGenerator(const char *s) {
   uint32_t hz, duty = 50, prescaler, period;
   bool ok = argument(s, 8000000, &hz) && hz;
-  if (ok && mode == HIZ) return put("pins are off in HiZ, choose a mode with m\r\n");
   if (ok && hz <= 10000 && cmdWave(s, hz)) { putRate(); return put(" on PA0\r\n"); }
   if (!ok || (!atEnd(s) && !argument(s, 99, &duty)) || !duty || !atEnd(s))
     return put("G <1 to 8000000 Hz> [duty 1 to 99 %]  or  G <1 to 10000 Hz> sine | tri | saw\r\n");

@@ -1,0 +1,172 @@
+"""python test_device.py    checks device.py against the simulator; no BusPill needed."""
+import os
+import tempfile
+import time
+
+import modbus
+import sensors
+from device import BusPillError, Device, parse_bytes
+from simulator import FLASH, FakePort
+
+
+def fails(code, f, *args):
+    try:
+        f(*args)
+    except BusPillError as e:
+        assert e.code == code, e
+    else:
+        raise AssertionError(f"{code} expected")
+
+
+def wait(condition, seconds=4):
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, "timeout"
+        time.sleep(0.01)
+
+
+assert parse_bytes('0x1F 31, 0b11 "Hi there" 010') == [31, 31, 3, *b"Hi there", 10]
+for bad in ("256", "0xZZ", "-1", "hello", '"open'):
+    fails("bytes", parse_bytes, bad)
+
+ports, plugged = [], ["COM1"]
+def opener(name):
+    ports.append(FakePort())
+    return ports[-1]
+d = Device(lambda: list(plugged), opener)
+wait(lambda: d.status == "connected")
+assert d.version == "2.2.0" and d.mode == "HiZ"
+
+# generator starts from HiZ and survives a mode change, pull-ups come back too
+assert d.generate(1000, "sine") == {"command": "G 1000 sine", "hz": 1000.0, "shape": "sine"}
+assert d.volts()[0] is None
+assert d.mode == "HiZ"
+d.pin("A", "PB8")
+assert d.standby and d.generator  # a mode only for the pin: its bus is not shown as used
+d.set_weak("I2C", True)
+assert d.i2c_scan() == [0x20, 0x3C, 0x40, 0x48, 0x68, 0x76] and not d.standby
+assert d.spi_flash() == ([0xEF, 0x40, 0x10], 65536)
+assert d.mode == "SPI" and d.generator["shape"] == "sine" and ports[-1].gen == "G 1000 sine"
+d.i2c_scan()
+assert ports[-1].weak
+d.command("g")
+assert d.generator is None and isinstance(d.volts()[0], int)
+
+assert d.i2c_transfer(0x3C, [0], 4) == ([0, 1, 2, 3], True)
+assert d.i2c_transfer(0x21, [0], 0) == ([], False)
+assert len(d.i2c_transfer(0x3C, list(range(256)) * 2, 300)[0]) == 300  # many lines
+d.oled(0x3C, "ssd1306", [[255] * 128] * 8)
+fails("nack", d.oled, 0x21, "ssd1306", [[0] * 128] * 8)
+fails("range", d.i2c_transfer, 0x80, [], 1)
+
+assert d.pin("A", "PB8") == 1 and d.pins == {"PB8": 1}
+assert d.spi_transfer([0x9F], 3, False) == [0, 1, 2]
+assert d.pins == {}  # the mode change released it
+assert d.spi_read(0x1FE, 20) == FLASH[0x1FE:0x1FE + 20]
+path = os.path.join(tempfile.mkdtemp(), "flash.bin")
+d.save_flash(0, 65536, path)
+fails("busy", d.command, "v")
+wait(lambda: d.job is None, 20)
+assert d.job_result["done"] == 65536 and "error" not in d.job_result and open(path, "rb").read() == FLASH
+
+temps = d.one_wire(True)
+assert len(temps) == 4 and temps[1]["celsius"] < 0 and temps[0]["id"].startswith("28 FF")
+
+# terminal: every byte passes, other commands end it by themselves
+d.open_terminal(115200)
+d.send(bytes(range(256)))
+wait(lambda: d.uart_count == 256)
+assert d.bridge and bytes(d.uart) == bytes(range(256))
+d.generate(500)
+assert not d.bridge and d.mode == "HiZ"
+d.open_terminal(9600, "8E1")
+assert ports[-1].parity == "E" and ports[-1].baudrate == 9600 and ports[-1].gen
+assert modbus.request(1, 3, 0, 10).hex() == "01030000000ac5cd"  # known example
+assert modbus.request(17, 6, 1, [3]).hex() == "110600010003" + modbus.crc(bytes.fromhex("110600010003")).hex()
+assert modbus.transact(d, 1, 3, 0, 3) == [215, 482, 0xFF38]
+assert modbus.transact(d, 1, 6, 10, [-2]) == [] and modbus.transact(d, 1, 6, 11, [24, 0x1818]) == []
+assert modbus.transact(d, 1, 4, 10, 3) == [0xFFFE, 24, 0x1818]
+fails("mb_refused", modbus.transact, d, 1, 3, 99, 2)
+fails("mb_silent", modbus.transact, d, 2, 3, 0, 1, 0.05)
+fails("range", modbus.transact, d, 1, 3, 0, 126)
+coils = modbus.request(1, 1, 0, 10)
+reply = bytes([1, 1, 2, 0b101, 0b10]); reply += modbus.crc(reply)
+assert modbus.answer(coils, coils + reply) == [1, 0, 1, 0, 0, 0, 0, 0, 0, 1]  # with echo
+done = [modbus.complete(coils, (coils + reply)[:n]) for n in range(len(coils + reply) + 1)]
+assert done == [False] * (len(done) - 1) + [True]  # also when the bytes come in one by one
+fails("mb_silent", modbus.answer, coils, coils)
+fails("mb_garbled", modbus.answer, coils, reply[:-1] + b"?")
+fails("mb_other", modbus.answer, modbus.request(2, 1, 0, 10), reply)
+fails("range", d.open_terminal, 300)
+assert d.i2c_scan() and not d.bridge and d.generator["hz"] == 500
+d.command("g")
+fails("terminal_closed", d.send, b"x")
+
+fails("line", d.command, "x" * 250)
+fails("line", d.command, "v\rA PB8")
+fails("device", d.checked, "nonsense")
+d.command("m uart")      # by hand
+assert d.mode == "UART"
+d.all_off()
+assert d.mode == "HiZ"
+
+# I2C sensors
+def near(got, *want):
+    assert len(got) == len(want) and all(abs(g[1] - w) < 0.006 for g, w in zip(got, want)), got
+def sensor(kind, address, option=0.1): return sensors.I2C[kind](sensors.Bus(d, address), option)
+assert abs(sensor("bme280", 0x76)[2][1] - 1006.53) < 0.01  # the example of the data sheet
+near(sensor("bme280", 0x76)[:1], 25.08)
+near(sensor("ina219", 0x40), 12, 123.4, 1480.8)
+assert [round(r[1]) for r in sensor("ads1115", 0x48)] == [1, 2, 3, 4]
+assert sensor("ds3231", 0x68)[0][1] is None  # not set yet
+sensors.set_clock(sensors.Bus(d, 0x68), True)
+assert sensor("ds3231", 0x68)[0][1].startswith(time.strftime("%Y-%m-%d %H:%M")) and sensor("ds3231", 0x68)[1][1] == 23.25
+sensors.Bus(d, 0x20).write(0xA5)
+assert [r[1] for r in sensor("pcf8574", 0x20)] == [1, 0, 1, 0, 0, 1, 0, 1]
+fails("nack", sensor, "sht3x", 0x44)
+fails("other_chip", sensor, "ina226", 0x40)
+
+class Canned:  # answers in order, whatever is asked
+    def __init__(self, *answers): self.answers = list(answers)
+    def write(self, *data): pass
+    def read(self, write, count):
+        assert len(self.answers[0]) == count
+        return bytes(self.answers.pop(0))
+assert sensors.crc8(b"\xBE\xEF") == 0x92  # the example of the SHT3x data sheet
+half = [0x80, 0x00, sensors.crc8(b"\x80\x00")] * 2
+near(sensors.sht3x(Canned(half), 0), 42.5, 50)
+near(sensors.sht4x(Canned(half), 0), 42.5, 56.5)
+fails("garbled", sensors.sht3x, Canned([0x80, 0, 0] * 2), 0)
+aht = [0x1C, 0x80, 0, 0x06, 0, 0]
+near(sensors.aht20(Canned([0x18], aht + [sensors.crc8(aht)]), 0), 25, 50)
+near(sensors.bh1750(Canned([0x83, 0x90]), 0), 28066.67)  # the example of the data sheet
+near(sensors.lm75(Canned([0xE7, 0x00]), 0), -25)
+near(sensors.ina226(Canned(b"TI", [0x25, 0x80], [0x03, 0xE8]), 0.1), 12, 25, 300)
+near(sensors.mpu6050(Canned([0x40], [0x40, 0, 0xC0, 0, 0, 0, 0, 0, 0, 131, 0xFF, 125, 0, 0]), 0), 1, -1, 0, 1, -1, 0, 36.53)
+
+# 1-Wire
+devices = d.one_wire(False)
+assert [x["id"][:2] for x in devices] == ["28", "28", "3A", "2D"] and d.one_wire(True)[2]["celsius"] is None
+assert sensors.crc8_maxim(bytes.fromhex("021CB801000000A2")) == 0  # the example of Maxim
+assert sensors.resolution(d, devices[1]["id"]) == 12 and sensors.resolution(d, devices[1]["id"], 9) == 9
+assert sensors.resolution(d, devices[0]["id"]) == 12
+assert sensors.switch(d, devices[2]["id"], [True, False]) == {"pins": [0, 1], "on": [True, False]}
+assert sensors.memory(d, devices[3]["id"]) == list(range(128))
+fails("other_chip", sensors.memory, d, devices[0]["id"])
+d.all_off()
+
+# unplug and plug in again
+ports[-1].unplugged = True
+fails("not_connected", d.command, "v")
+plugged.clear()
+time.sleep(0.8)
+assert d.status == "searching"
+plugged.append("COM9")
+wait(lambda: d.status == "connected" and d.name == "COM9")
+d.set_auto(False)
+time.sleep(0.8)
+assert d.status == "paused"
+d.set_auto(True)
+wait(lambda: d.status == "connected")
+d.close()
+print("all tests passed")

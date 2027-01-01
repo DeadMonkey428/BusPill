@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>BusPill</title>
+<style>
+:root {
+  --board: #14202b; --board2: #1d2d3b; --pcb: #0f5fa8; --silk: #dfe9f1; --dim: #9fb3c4;
+  --desk: #e9eef2; --sheet: #ffffff; --ink: #14202b; --ink2: #4a5b69; --line: #c9d4dc;
+  --uart: #2f7d45; --i2c: #8050c0; --spi: #2870bd; --wire: #15797e; --gen: #b35c00; --pins: #4a5b69; --bad: #c0342c;
+  --f: var(--gen);
+  font: 16px/1.45 Bahnschrift, "Segoe UI", sans-serif; color: var(--ink);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; height: 100vh; display: grid; grid-template: minmax(0,1fr) auto / 292px minmax(0,1fr); background: var(--desk); overflow: hidden; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--sheet); border-radius: 4px; padding: 7px 14px; }
+button:hover:not(:disabled) { border-color: var(--f); }
+button.go { background: var(--f); border-color: var(--f); color: #fff; }
+button.go:hover:not(:disabled) { filter: brightness(1.12); }
+button:disabled, input:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 3px solid #5cc8ff; outline-offset: 2px; }
+input, select, textarea { background: #fff; border: 1px solid #8fa1ae; border-radius: 4px; padding: 7px 9px; min-width: 0; }
+input, select { height: 40px; } input[type=range], input[type=checkbox] { height: auto; } input[type=number] { width: 8.5em; } input[type=range] { padding: 0; accent-color: var(--f); } input[type=checkbox] { accent-color: var(--f); width: 17px; height: 17px; margin: 0 7px 0 0; vertical-align: -3px; }
+code, .data, textarea.data, input.data { font-family: "Cascadia Mono", Consolas, monospace; font-size: 14px; }
+h1, h2, p { margin: 0; } h1 { font-size: 27px; font-weight: 600; line-height: 1.2; } h2 { font-size: 18px; font-weight: 600; margin-bottom: 12px; }
+
+#side { grid-row: 1 / 3; background: var(--board); color: var(--silk); display: flex; flex-direction: column; padding: 18px 16px 16px; min-height: 0; }
+#link { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; }
+#link strong { font-size: 24px; font-weight: 600; } #link span { color: var(--dim); font-size: 14px; grid-column: 1 / 3; min-height: 2.9em; }
+#side button { background: var(--board2); border-color: #3a5063; color: var(--silk); }
+#board { flex: 1; min-height: 0; width: 100%; margin: 4px 0 10px; }
+#board text { font: 600 2.05px Bahnschrift, sans-serif; } #board .pin { cursor: pointer; } #board .off { opacity: .42; } #board .pin:hover { opacity: 1; }
+#board .pin:focus-visible { outline: none; } #board .pin:focus-visible .pill { stroke: #5cc8ff; stroke-width: .5; }
+#alloff { width: 100%; padding: 10px; }
+
+main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+nav { display: flex; gap: 6px; padding: 16px 24px 0; }
+nav button { --f: var(--c); border: 0; background: none; padding: 8px 14px 11px; border-radius: 4px 4px 0 0; color: var(--ink2); font-size: 17px; }
+nav button[aria-selected=true] { background: var(--c); color: #fff; }
+nav button:hover:not([aria-selected=true]) { color: var(--c); background: #dce4ea; }
+nav select { margin-left: auto; align-self: start; padding: 4px 6px; }
+#sheet { flex: 1; overflow: auto; background: var(--sheet); border-top: 4px solid var(--f); padding: 24px 26px 30px; }
+#sheet > section { max-width: 1060px; } .part { padding-top: 24px; margin-top: 26px; border-top: 1px solid var(--line); }
+.row { display: flex; flex-wrap: wrap; gap: 12px 14px; align-items: end; } .row > label { display: grid; gap: 4px; color: var(--ink2); font-size: 15px; } .row > label > * { color: var(--ink); font-size: 16px; }
+.row > label.check { display: block; padding-bottom: 8px; font-size: 16px; color: var(--ink); } .grow { flex: 1; min-width: 220px; }
+.panel { margin-top: 20px; } .readings { margin: 14px 0; } .readings td { font-size: 18px; } .readings tr[data-i] { cursor: pointer; } .readings i { display: inline-block; width: 11px; height: 11px; border-radius: 50%; margin-right: 9px; } .readings button { padding: 3px 10px; font-size: 16px; }
+.hint { color: var(--ink2); max-width: 78ch; text-wrap: pretty; margin-top: 10px; font-size: 15px; }
+.out { background: #f2f5f7; border-radius: 4px; padding: 10px 12px; margin: 14px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 42px; max-height: 290px; overflow: auto; user-select: text; }
+#message { background: #fbe9e7; color: #7c1d17; border-left: 4px solid var(--bad); padding: 10px 14px; margin: 14px 24px 0; display: flex; gap: 12px; align-items: start; }
+#message span { flex: 1; } #message button { border: 0; background: none; padding: 0 4px; color: inherit; }
+canvas.chart { width: 100%; display: block; }
+
+.shapes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 18px 0 20px; }
+.shapes button { padding: 12px 10px 8px; } .shapes svg { display: block; width: 100%; height: 42px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linejoin: round; }
+.shapes button[aria-pressed=true] { background: var(--f); color: #fff; border-color: var(--f); }
+.dial { display: grid; grid-template-columns: 9em minmax(0,1fr) 11em; gap: 14px 18px; align-items: center; margin-bottom: 18px; } .dial input[type=range] { width: 100%; } .unit { white-space: nowrap; }
+.grid { display: grid; grid-template-columns: 3em repeat(16, minmax(0, 1fr)); gap: 3px; margin-top: 16px; max-width: 820px; font-size: 14px; }
+.grid span { color: var(--ink2); text-align: center; align-self: center; } .grid button { padding: 4px 0; font-size: 14px; border-color: transparent; background: #f2f5f7; color: #8194a2; }
+.grid button.found { background: var(--f); color: #fff; } .grid button[aria-pressed=true] { box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--f); }
+.oled { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 20px; align-items: start; } .oled canvas { width: 384px; image-rendering: pixelated; background: #05080a; border: 10px solid #05080a; border-radius: 6px; }
+.oled textarea { width: 100%; height: 92px; resize: vertical; margin-bottom: 12px; }
+#term { height: 300px; max-height: none; background: #14202b; color: #e6eef4; }
+progress { width: 100%; height: 12px; accent-color: var(--f); margin-top: 14px; }
+.volts { display: flex; gap: 46px; margin-bottom: 6px; } .volts b { font-size: 42px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; } .volts i { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 7px; }
+table { border-collapse: collapse; } td, th { padding: 6px 18px 6px 0; text-align: left; border-bottom: 1px solid var(--line); } th { font-weight: 400; color: var(--ink2); }
+.pinlist { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 0 34px; } .pinlist div { display: flex; gap: 6px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--line); } .pinlist strong { width: 3.4em; font-weight: 600; } .pinlist em { flex: 1; font-style: normal; color: var(--ink2); font-size: 15px; } .pinlist button { padding: 4px 10px; } .pinlist button[aria-pressed=true] { background: var(--f); color: #fff; border-color: var(--f); }
+
+#log { border-top: 1px solid var(--line); background: #dce4ea; padding: 10px 24px 14px; min-width: 0; }
+#lines { height: 118px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; font-size: 13.5px; line-height: 1.4; } #lines b { font-weight: 600; } #lines .bad { color: var(--bad); }
+#log form { display: flex; gap: 8px; margin-top: 8px; align-items: center; } #log input { flex: 1; } #log label { font-size: 15px; color: var(--ink2); }
+@media (max-width: 1120px) { .oled { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: no-preference) { #board .live { animation: pulse 1.6s ease-in-out infinite; } @keyframes pulse { 50% { opacity: .78; } } }
+</style>
+</head>
+<body>
+<aside id="side">
+  <div id="link"><strong>BusPill</strong><button id="connect"></button><span id="state" role="status"></span></div>
+  <svg id="board" viewBox="-2 -3 38 66" aria-label="Blue Pill"></svg>
+  <button id="alloff" data-t="allOff"></button>
+</aside>
+<main>
+  <nav role="tablist"></nav>
+  <div id="message" role="alert" hidden><span></span><button aria-label="OK">✕</button></div>
+  <div id="sheet">
+    <section id="p-gen">
+      <h1 data-t="genTitle"></h1>
+      <div class="shapes"></div>
+      <div class="dial">
+        <label for="hz" data-t="freq"></label><input type="range" id="hzSlide" min="0" max="1000" aria-label="Hz"><span class="unit"><input type="number" id="hz" min="1" value="1000"> Hz</span>
+        <label for="duty" class="duty" data-t="duty"></label><input type="range" id="dutySlide" class="duty" min="1" max="99" value="50" aria-label="%"><span class="unit duty"><input type="number" id="duty" min="1" max="99" value="50"> %</span>
+      </div>
+      <canvas class="chart" id="wave" height="190"></canvas>
+      <div class="row" style="margin-top:16px"><button class="go" id="genGo"></button><button id="genOff" data-t="genOff"></button><span id="genState" style="padding-bottom:8px"></span></div>
+      <p class="hint" id="genHint"></p>
+    </section>
+    <section id="p-i2c">
+      <h1 data-t="i2cTitle"></h1>
+      <div class="row" style="margin-top:16px"><button class="go" id="scan" data-t="scan"></button><label class="check"><input type="checkbox" data-weak="I2C"><span data-t="weak"></span></label></div>
+      <div class="grid" id="addresses"></div><p class="hint" id="scanHint"></p>
+      <div class="part"><div class="row"><label><span data-t="address"></span><select id="addr" class="data"></select></label><label><span data-t="devKind"></span><select id="kind"></select></label></div>
+        <div id="i2cBytes" class="panel"><form class="row" id="i2cForm">
+          <label class="grow"><span data-t="write"></span><input id="i2cW" class="data" value="0x00" spellcheck="false"></label>
+          <label><span data-t="readN"></span><input type="number" id="i2cN" min="0" max="4096" value="1"></label><button class="go" data-t="transferGo"></button></form>
+          <p class="hint" data-t="byteHint"></p><div class="out data" id="i2cOut"></div></div>
+        <div id="i2cOled" class="panel" hidden><div class="oled"><div>
+          <textarea id="oledText" maxlength="200" spellcheck="false" aria-label="OLED">BusPill</textarea>
+          <div class="row"><label><span data-t="display"></span><select id="oledKind"><option value="ssd1306">SSD1306 128 × 64</option><option value="ssd1306-32">SSD1306 128 × 32</option><option value="sh1106">SH1106 128 × 64</option></select></label>
+            <label><span data-t="size"></span><input type="number" id="oledSize" min="8" max="60" value="28" style="width:5em"></label><button class="go" id="oledGo" data-t="oledGo"></button></div></div><canvas id="oled" width="128" height="64"></canvas></div></div>
+        <div id="i2cSensor" class="panel" hidden><div class="row"><button class="go" id="sense" data-t="measure"></button><label class="check"><input type="checkbox" id="senseLive"><span data-t="owLive"></span></label>
+          <label id="shuntL"><span data-t="shunt"></span><input type="number" id="shunt" min="0.0001" step="any" value="0.1"></label><button id="clockSet" data-t="clockSet"></button></div>
+          <div id="senseTable" class="readings"></div><canvas class="chart" id="senseChart" height="230"></canvas><p class="hint" id="senseHint"></p></div></div>
+    </section>
+    <section id="p-spi">
+      <h1 data-t="spiTitle"></h1>
+      <div class="row" style="margin-top:16px"><button class="go" id="flash" data-t="flashGo"></button><span id="flashId" style="padding-bottom:8px"></span></div>
+      <div class="part"><h2 data-t="flashRead"></h2>
+        <div class="row"><label><span data-t="from"></span><input type="number" id="dumpAt" min="0" value="0"></label><label><span data-t="count"></span><input type="number" id="dumpN" min="1" value="256"></label>
+          <button id="dumpShow" data-t="dumpShow"></button><button class="go" id="dumpSave" data-t="dumpSave"></button><button id="dumpStop" data-t="cancel" hidden></button></div>
+        <progress id="dumpBar" max="1" hidden></progress><p class="hint" id="dumpState"></p><div class="out data" id="dumpOut"></div></div>
+      <div class="part"><h2 data-t="transfer"></h2>
+        <form class="row" id="spiForm"><label class="grow"><span data-t="write"></span><input id="spiW" class="data" value="0x9F" spellcheck="false"></label>
+          <label><span data-t="readN"></span><input type="number" id="spiN" min="0" max="4096" value="3"></label><label class="check"><input type="checkbox" id="duplex"><span data-t="duplex"></span></label><button class="go" data-t="transferGo"></button></form>
+        <p class="hint" data-t="byteHint"></p><div class="out data" id="spiOut"></div></div>
+    </section>
+    <section id="p-uart">
+      <h1 data-t="uartTitle"></h1>
+      <div class="row" style="margin-top:16px"><label><span data-t="protocol"></span><select id="protocol"><option value="text" data-t="pText"><option value="at" data-t="pAt"><option value="modbus">Modbus RTU<option value="gps">GPS (NMEA)</select></label>
+        <label><span data-t="baud"></span><input id="baud" type="number" list="bauds" min="1200" max="2000000" value="115200"><datalist id="bauds"><option>4800<option>9600<option>19200<option>38400<option>57600<option>115200<option>230400<option>460800<option>921600</datalist></label>
+        <label><span data-t="form"></span><select id="form"><option>8N1<option>8E1<option>8O1<option>8N2</select></label><button class="go" id="termGo"></button></div>
+      <div id="modbus" class="part" hidden>
+        <form class="row" id="mbForm"><label><span data-t="mbUnit"></span><input type="number" id="mbUnit" min="1" max="247" value="1" style="width:6em"></label>
+          <label><span data-t="mbFunction"></span><select id="mbFunction"><option value="3" data-t="mb3"><option value="4" data-t="mb4"><option value="1" data-t="mb1"><option value="2" data-t="mb2"><option value="6" data-t="mb6"><option value="5" data-t="mb5"></select></label>
+          <label><span data-t="mbAddress"></span><input type="number" id="mbAddress" min="0" max="65535" value="0" style="width:7em"></label>
+          <label id="mbCountL"><span data-t="mbCount"></span><input type="number" id="mbCount" min="1" max="2000" value="10" style="width:6em"></label>
+          <label id="mbValuesL" class="grow" hidden><span data-t="mbValues"></span><input id="mbValues" class="data" value="0" spellcheck="false"></label><button class="go" data-t="transferGo"></button>
+          <label class="check" id="mbLiveL"><input type="checkbox" id="mbLive"><span data-t="mbLive"></span></label></form>
+        <div class="row" style="margin-top:14px"><button id="mbScan"></button><span id="mbFound" style="padding-bottom:8px"></span></div>
+        <div id="mbOut" style="margin-top:14px;max-height:420px;overflow:auto"></div><p class="hint" data-t="mbHint"></p></div>
+      <div id="gps" class="part" hidden></div>
+      <div id="at" class="part" hidden><div class="row"><label><span data-t="atSet"></span><select id="atSet"><option value="modem" data-t="atModem"><option value="esp">ESP8266 / ESP32<option value="hc05">Bluetooth HC-05</select></label><button id="atBaud" data-t="atBaud"></button></div>
+        <div class="row" id="atQuick" style="margin-top:14px;gap:8px"></div><p class="hint" id="atState" role="status" style="font-size:17px;color:var(--ink);min-height:1.5em"></p></div>
+      <div id="terminal"><div class="row" style="margin-top:16px"><label class="check"><input type="checkbox" id="hex"><span data-t="hexView"></span></label><button id="termClear" data-t="clear"></button></div>
+      <div class="out data" id="term"></div>
+      <form class="row" id="sendForm" style="margin-top:12px"><label class="grow"><span data-t="sendText"></span><input id="sendText" class="data" spellcheck="false" autocomplete="off"></label>
+        <label><span data-t="ending"></span><select id="ending"><option value="&#13;&#10;">CR LF<option value="&#10;">LF<option value="&#13;">CR<option value="" data-t="none"><option value="bytes" data-t="asBytes"></select></label><button class="go" data-t="send"></button></form></div>
+      <p class="hint" data-t="uartHint"></p>
+    </section>
+    <section id="p-wire">
+      <h1 data-t="wireTitle"></h1>
+      <div class="row" style="margin-top:16px"><button class="go" id="owScan" data-t="scan"></button><label class="check"><input type="checkbox" data-weak="1WIRE"><span data-t="weak1"></span></label></div>
+      <div class="row" id="owList" style="margin-top:14px;gap:8px"></div><p class="hint" id="owHint"></p>
+      <div class="part"><div class="row"><label><span data-t="devKind"></span><select id="owKind"><option value="ds18b20">DS18B20, DS1822<option value="ds18s20">DS18S20<option value="ds2413">DS2413<option value="eeprom">DS2431, DS2433, DS28EC20<option value="bytes" data-t="transfer"></select></label></div>
+        <div id="owTempP" class="panel"><div class="row"><button class="go" id="owTemp" data-t="owTemp"></button><label class="check"><input type="checkbox" id="owLive"><span data-t="owLive"></span></label>
+          <label id="owBitsL"><span data-t="owBits"></span><select id="owBits"><option value="9">9 Bit, 0.5 °C<option value="10">10 Bit, 0.25 °C<option value="11">11 Bit, 0.125 °C<option value="12" selected>12 Bit, 0.0625 °C</select></label><button id="owBitsSet" data-t="save"></button></div>
+          <div id="owTable" class="readings"></div><canvas class="chart" id="owChart" height="230"></canvas><p class="hint" data-t="owTempHint"></p></div>
+        <div id="owSwitchP" class="panel" hidden><div class="row"><button class="go" id="owSwitchRead" data-t="read"></button></div><div id="owSwitch" class="readings"></div><p class="hint" data-t="owSwitchHint"></p></div>
+        <div id="owMemoryP" class="panel" hidden><div class="row"><button class="go" id="owMemory" data-t="flashRead"></button></div><div class="out data" id="owMemoryOut"></div></div>
+        <div id="owBytesP" class="panel" hidden><form class="row" id="owForm"><label class="grow"><span data-t="write"></span><input id="owW" class="data" value="0xBE" spellcheck="false"></label><label><span data-t="readN"></span><input type="number" id="owN" min="0" max="4096" value="9"></label><button class="go" data-t="transferGo"></button></form>
+          <p class="hint" data-t="owBytesHint"></p><div class="out data" id="owOut"></div></div></div>
+    </section>
+    <section id="p-pins">
+      <h1 data-t="voltTitle"></h1>
+      <div class="volts" style="margin-top:14px"><div><i style="background:#2a78d6"></i>A0<br><b id="v0">–</b></div><div><i style="background:#1baf7a"></i>A1<br><b id="v1">–</b></div></div>
+      <canvas class="chart" id="voltChart" height="230"></canvas>
+      <div class="row" style="margin-top:12px"><label><span data-t="window"></span><select id="span"><option value="5">5 s<option value="30" selected>30 s<option value="300">5 min</select></label><button id="voltPause"></button></div>
+      <p class="hint" data-t="voltHint"></p>
+      <div class="part"><h2 data-t="pinTitle"></h2><div class="pinlist"></div><p class="hint" data-t="pinHint"></p></div>
+    </section>
+  </div>
+</main>
+<div id="log"><div id="lines" class="data" aria-live="off"></div>
+  <form id="rawForm"><label for="raw" id="rawLabel"></label><input id="raw" class="data" spellcheck="false" autocomplete="off"><button data-t="send"></button><button type="button" id="rawStop" data-t="cancel"></button></form></div>
+
+<script>
+"use strict";
+const T = {
+de: { gen:"Generator", i2c:"I2C", spi:"SPI", uart:"UART", wire:"1-Wire", pins:"Spannung und Pins", allOff:"Alle Pins abschalten", connect:"Verbinden", disconnect:"Trennen",
+  searching:"Kein BusPill gefunden. Steck ihn per USB an.", connected:"Verbunden an {port}, Firmware {version}", port_busy:"Ein anderes Programm benutzt den BusPill. Schliess es, dann geht es hier weiter.", old_firmware:"Dieser BusPill braucht Firmware 2.2.0 oder neuer.", paused:"Getrennt. Andere Programme können den BusPill jetzt benutzen.",
+  genTitle:"Signal an A0 ausgeben", square:"Rechteck", sine:"Sinus", tri:"Dreieck", saw:"Sägezahn", freq:"Frequenz", duty:"Anteil an", genGo:"Signal einschalten", genOn:"Läuft", genOff:"Signal abschalten", genRuns:"A0 gibt {hz} aus.", genIdle:"A0 ist aus.",
+  hintSquare:"Rechteck mit 0 und 3.3 V. Nicht jede Frequenz geht genau auf, angezeigt wird die tatsächlich eingestellte.", hintWave:"Aus A0 kommen schnelle Pulse. Erst mit einem Filter wird daraus eine glatte Spannung: 1 kΩ von A0 zum Ausgang, 33 nF vom Ausgang nach GND.",
+  i2cTitle:"I2C-Geräte finden und ansprechen", scan:"Geräte suchen", weak:"Schwache interne Pull-ups (kurze Kabel)", weak1:"Schwacher interner Pull-up", noScan:"SCL an B6, SDA an B7, dazu GND und die Speisung des Geräts.", found:"{n} gefunden. Klick eine Adresse an, um mit dem Gerät zu arbeiten.", found0:"Kein Gerät hat geantwortet. Prüf Speisung, GND und ob SCL und SDA vertauscht sind.", maybe:"{a} ist oft: {what}.",
+  transfer:"Bytes übertragen", address:"Adresse", write:"Schreiben", readN:"Lesen (Bytes)", transferGo:"Übertragen", byteHint:"Werte wie 0x1F, 31 oder \"Text\", mit Leerzeichen getrennt. Zuerst wird geschrieben, dann gelesen.", nackOut:"Das Gerät hat nicht bestätigt (NACK).", okOut:"Geschrieben und bestätigt.", doneOut:"Gesendet.",
+  devKind:"Gerät", kBytes:"Bytes übertragen", kOled:"OLED-Display", kFits:"Passt zu {a}", kOther:"Andere Adresse üblich", measure:"Messen", save:"Speichern", shunt:"Messwiderstand (Ω)", clockSet:"Auf PC-Zeit stellen", clockNone:"nicht gestellt", sensePick:"Klick eine Zeile an, um ihre Kurve zu sehen.", senseMpu:"Werte ohne Kalibrierung. ", sensePcf:"High heisst schwach nach oben gezogen, der Pin ist dann auch Eingang. Low zieht ihn nach GND. ", senseAds:"AIN0 bis AIN3 sind die Eingänge A0 bis A3 auf dem ADS1115-Modul, nicht die Pins des BusPill. Gemessen wird gegen GND, Messbereich bis 4.096 V, aber nie mehr als die Speisung des ADS1115 anlegen. ",
+  v_temperature:"Temperatur", v_humidity:"Luftfeuchtigkeit", v_pressure:"Luftdruck", v_light:"Helligkeit", v_voltage:"Spannung", v_current:"Strom", v_power:"Leistung", v_clock:"Datum und Zeit", v_accel:"Beschleunigung", v_gyro:"Drehrate",
+  display:"Display", size:"Schriftgrösse", oledGo:"Auf Display zeigen",
+  spiTitle:"SPI-Flash auslesen", flashGo:"Chip erkennen", flashIs:"ID {id}, {size}", flashUnknown:"ID {id}, Grösse unbekannt", flashRead:"Speicher lesen", from:"Ab Adresse", count:"Anzahl Bytes", dumpShow:"Anzeigen", dumpSave:"Als Datei speichern", cancel:"Abbrechen", saving:"{done} von {total} gelesen, noch etwa {left}.", saved:"Gespeichert: {path}", savedPart:"Abgebrochen. Die Datei enthält nur die ersten {done}: {path}", showMax:"Angezeigt werden höchstens 4096 Bytes.", duplex:"Auch beim Schreiben lesen",
+  uartTitle:"Serielle Geräte ansprechen", protocol:"Protokoll", pText:"Text / Bytes", pAt:"AT-Befehle", atSet:"Gerät", atModem:"Mobilfunkmodem", atBaud:"Baudrate suchen",
+  atTry:"Suche mit {baud} Baud …", atFound:"Das Gerät antwortet mit {baud} Baud.", atNotFound:"Keine Antwort bei den üblichen Baudraten. Prüf Speisung, GND und ob TX und RX gekreuzt sind.", atHintmodem:"Klick einen Befehl an oder gib unten einen eigenen ein.", atHintesp:"Braucht die AT-Firmware von Espressif auf dem Chip, meist mit 115200 Baud.", atHinthc05:"Halte beim Einschalten die Taste am Modul gedrückt. Dann antwortet es mit 38400 Baud.",
+  atWait:"{cmd}: warte auf Antwort …", atOk:"{cmd}: OK nach {s} s.", atFail:"{cmd}: {why}", atInput:"{cmd}: Das Gerät wartet auf Eingabe.", atSignal:"Signal {dbm} dBm.", atNoSignal:"Kein Empfang.", cme3:"nicht erlaubt", cme4:"nicht unterstützt", cme10:"keine SIM-Karte", cme11:"PIN nötig", cme12:"PUK nötig", cme13:"SIM-Karte defekt", cme14:"SIM-Karte ist beschäftigt", cme16:"falsche PIN", cme30:"kein Netz", form:"Format", baud:"Baudrate", termOpen:"Verbindung öffnen", termClose:"Verbindung schliessen", hexView:"Als Hex zeigen", clear:"Leeren", sendText:"Senden", ending:"Zeilenende", none:"keines", asBytes:"Bytes (0x1F 31)", send:"Senden", uartHint:"TX ist A9, RX ist A10, mit 3.3 V. Andere Funktionen schliessen die Verbindung von selbst.",
+  mbUnit:"Gerät", mbFunction:"Funktion", mbAddress:"Ab Adresse", mbCount:"Anzahl", mbValues:"Werte", mbLive:"Laufend lesen", mb3:"Holding-Register lesen (3)", mb4:"Input-Register lesen (4)", mb1:"Coils lesen (1)", mb2:"Eingänge lesen (2)", mb6:"Register schreiben (6, 16)", mb5:"Coils schreiben (5, 15)",
+  mbScan:"Geräte suchen", mbScanning:"Suche bei {a} abbrechen", mbFound:"Gefunden: {list}", mbNone:"Kein Gerät gefunden. Prüf Baudrate, Format und ob A und B vertauscht sind.", mbWritten:"Geschrieben und bestätigt.", mbA:"Adresse", mbV:"Wert", mbS:"Mit Vorzeichen", mbF:"Float mit nächstem", mbHint:"Für RS485 braucht es einen Wandler zwischen A9/A10 und dem Bus, der die Richtung selbst umschaltet. Adressen zählen ab 0: Register 40001 in einem Handbuch ist hier Adresse 0. Manche Geräte verlangen das Format 8E1.",
+  mb_silent:"Das Gerät antwortet nicht. Prüf Gerätenummer, Baudrate, Format und ob A und B vertauscht sind.", mb_garbled:"Die Antwort ist beschädigt. Prüf Baudrate, Format und Kabel.", mb_other:"Ein anderes Gerät hat geantwortet.", mb_refused:"Das Gerät lehnt ab: {why}", mbe1:"Diese Funktion kennt es nicht.", mbe2:"Diese Adresse gibt es nicht.", mbe3:"Der Wert oder die Anzahl ist nicht erlaubt.", mbe4:"Im Gerät ist ein Fehler aufgetreten.", mbe6:"Es ist beschäftigt.", mbe0:"Code {n}.",
+  gpsNone:"Noch keine GPS-Daten. Verbinde TX des Moduls mit A10. Die meisten Module senden mit 9600 Baud.", gpsPos:"Position", gpsTime:"Zeit (UTC)", gpsSats:"Satelliten", gpsAlt:"Höhe", gpsSpeed:"Geschwindigkeit", gpsWait:"Daten kommen an, aber noch keine Position. Im Freien dauert es oft eine Minute.",
+  wireTitle:"1-Wire-Geräte finden und ansprechen", owTemp:"Temperatur messen", owBits:"Auflösung", owBitsNow:"Auflösung ist {n} Bit.", owTempHint:"Gemessen werden alle Temperatursensoren an der Leitung. Die Auflösung gilt für das oben gewählte Gerät und bleibt ohne Strom gespeichert.", owSwitchHint:"Ein eingeschalteter Ausgang zieht den Pin nach GND.", owOn:"Einschalten", owOff:"Ausschalten", owPick:"Such zuerst Geräte und wähle eines aus.", owFound:"{n} gefunden. Gewählt: {name}.", owBytesHint:"Vor deinen Bytes wird das oben gewählte Gerät angesprochen, ohne Auswahl alle (0xCC).", owUnknown:"Gerät", owLive:"Laufend messen", wireHint:"Daten an B9, dazu 3.3 V und GND. Der Sensor braucht einen Pull-up von etwa 4.7 kΩ zwischen Daten und 3.3 V.", owNone:"Kein Gerät hat geantwortet.", sensor:"Gerät", temp:"Temperatur", noTemp:"kein Messwert",
+  voltTitle:"Spannung an A0 und A1", window:"Zeitfenster", pause:"Anhalten", resume:"Weiter messen", voltHint:"Höchstens 3.3 V anlegen. Offene Eingänge zeigen zufällige Werte. Für langsame Änderungen gedacht, schnelle Signale zeigt der LogicAnalyzer.",
+  pinTitle:"Pins schalten und lesen", low:"Low", high:"High", read:"Lesen", pinUsed:"benutzt: {mode}", reads:"liest {v}", pinHint:"High sind 3.3 V. Ein Moduswechsel, etwa von I2C zu SPI, schaltet alle hier gesetzten Pins ab.", rawLabel:"Befehl",
+  not_connected:"Der BusPill ist nicht verbunden.", timeout:"Der BusPill antwortet nicht. Zieh ihn ab und steck ihn neu an.", busy:"Es läuft noch ein Auslesen. Warte darauf oder brich es ab.", line:"Der Befehl ist zu lang oder enthält Zeichen, die der BusPill nicht kennt.", bytes:"„{detail}“ ist kein Byte. Möglich sind 0 bis 255, 0x00 bis 0xFF oder \"Text\".", range:"Ein Wert ist nicht im erlaubten Bereich.", nack:"Das Gerät hat nicht geantwortet. Prüf Adresse und Kabel.", garbled:"Die Daten sind beschädigt. Prüf Kabel und Pull-ups.", other_chip:"Dort sitzt ein anderer Chip ({detail}).", stopped:"Abgebrochen.", incomplete:"Es kamen zu wenig Daten an. Versuch es nochmals.", terminal_closed:"Öffne zuerst die Verbindung.", file:"Die Datei lässt sich nicht schreiben: {detail}",
+  e_bus:"Auf dem I2C-Bus fehlt die Spannung. Ist das Gerät gespeist und hat es Pull-ups? Sonst schalte die internen ein.", e_line:"Auf der Datenleitung fehlt die Spannung. Es fehlt ein Pull-up von 4.7 kΩ, oder schalte den internen ein.", e_flash:"Kein Flash-Chip hat geantwortet. Prüf Speisung, GND und ob MISO und MOSI vertauscht sind.", e_clock:"Ein Gerät hält die Taktleitung fest. Trenn kurz seine Speisung.", e_answer:"Die Antwort war gestört. Prüf Kabel und Pull-up.", device:"Der BusPill meldet: {detail}" },
+en: { gen:"Generator", i2c:"I2C", spi:"SPI", uart:"UART", wire:"1-Wire", pins:"Voltage and pins", allOff:"Switch all pins off", connect:"Connect", disconnect:"Disconnect",
+  searching:"No BusPill found. Plug it in over USB.", connected:"Connected on {port}, firmware {version}", port_busy:"Another program is using the BusPill. Close it to continue here.", old_firmware:"This BusPill needs firmware 2.2.0 or later.", paused:"Disconnected. Other programs can use the BusPill now.",
+  genTitle:"Output a signal on A0", square:"Square", sine:"Sine", tri:"Triangle", saw:"Sawtooth", freq:"Frequency", duty:"Duty cycle", genGo:"Switch signal on", genOn:"Running", genOff:"Switch signal off", genRuns:"A0 outputs {hz}.", genIdle:"A0 is off.",
+  hintSquare:"Square wave between 0 and 3.3 V. Not every frequency is possible; the one really set is shown.", hintWave:"A0 outputs fast pulses. A filter turns them into a smooth voltage: 1 kΩ from A0 to the output, 33 nF from the output to GND.",
+  i2cTitle:"Find and use I2C devices", scan:"Scan for devices", weak:"Weak internal pull-ups (short wires)", weak1:"Weak internal pull-up", noScan:"SCL to B6, SDA to B7, plus GND and the supply of the device.", found:"{n} found. Click an address to work with the device.", found0:"No device answered. Check supply, GND and whether SCL and SDA are swapped.", maybe:"{a} is often: {what}.",
+  transfer:"Transfer bytes", address:"Address", write:"Write", readN:"Read (bytes)", transferGo:"Transfer", byteHint:"Values like 0x1F, 31 or \"text\", separated by spaces. Writes first, then reads.", nackOut:"The device did not acknowledge (NACK).", okOut:"Written and acknowledged.", doneOut:"Sent.",
+  devKind:"Device", kBytes:"Transfer bytes", kOled:"OLED display", kFits:"Fits {a}", kOther:"Usually at another address", measure:"Measure", save:"Save", shunt:"Shunt resistor (Ω)", clockSet:"Set to PC time", clockNone:"not set", sensePick:"Click a row to see its curve.", senseMpu:"Values without calibration. ", sensePcf:"High means weakly pulled up, the pin is then also an input. Low pulls it to GND. ", senseAds:"AIN0 to AIN3 are the inputs A0 to A3 on the ADS1115 module, not the pins of the BusPill. Measured against GND, range up to 4.096 V, but never apply more than the supply of the ADS1115. ",
+  v_temperature:"Temperature", v_humidity:"Humidity", v_pressure:"Air pressure", v_light:"Brightness", v_voltage:"Voltage", v_current:"Current", v_power:"Power", v_clock:"Date and time", v_accel:"Acceleration", v_gyro:"Rotation rate",
+  display:"Display", size:"Font size", oledGo:"Show on display",
+  spiTitle:"Read an SPI flash chip", flashGo:"Identify chip", flashIs:"ID {id}, {size}", flashUnknown:"ID {id}, size unknown", flashRead:"Read memory", from:"From address", count:"Number of bytes", dumpShow:"Show", dumpSave:"Save as file", cancel:"Cancel", saving:"{done} of {total} read, about {left} left.", saved:"Saved: {path}", savedPart:"Cancelled. The file only holds the first {done}: {path}", showMax:"At most 4096 bytes are shown.", duplex:"Also read while writing",
+  uartTitle:"Talk to serial devices", protocol:"Protocol", pText:"Text / bytes", pAt:"AT commands", atSet:"Device", atModem:"Cellular modem", atBaud:"Find baud rate",
+  atTry:"Trying {baud} baud …", atFound:"The device answers at {baud} baud.", atNotFound:"No answer at the usual baud rates. Check supply, GND and whether TX and RX are crossed.", atHintmodem:"Click a command or type your own below.", atHintesp:"Needs the AT firmware of Espressif on the chip, usually at 115200 baud.", atHinthc05:"Hold the button on the module while switching it on. It then answers at 38400 baud.",
+  atWait:"{cmd}: waiting for the answer …", atOk:"{cmd}: OK after {s} s.", atFail:"{cmd}: {why}", atInput:"{cmd}: The device waits for input.", atSignal:"Signal {dbm} dBm.", atNoSignal:"No reception.", cme3:"not allowed", cme4:"not supported", cme10:"no SIM card", cme11:"PIN needed", cme12:"PUK needed", cme13:"SIM card failure", cme14:"SIM card is busy", cme16:"wrong PIN", cme30:"no network", form:"Format", baud:"Baud rate", termOpen:"Open connection", termClose:"Close connection", hexView:"Show as hex", clear:"Clear", sendText:"Send", ending:"Line ending", none:"none", asBytes:"bytes (0x1F 31)", send:"Send", uartHint:"TX is A9, RX is A10, at 3.3 V. Using another function closes the connection.",
+  mbUnit:"Device", mbFunction:"Function", mbAddress:"From address", mbCount:"Count", mbValues:"Values", mbLive:"Keep reading", mb3:"Read holding registers (3)", mb4:"Read input registers (4)", mb1:"Read coils (1)", mb2:"Read discrete inputs (2)", mb6:"Write registers (6, 16)", mb5:"Write coils (5, 15)",
+  mbScan:"Scan for devices", mbScanning:"Cancel scan at {a}", mbFound:"Found: {list}", mbNone:"No device found. Check baud rate, format and whether A and B are swapped.", mbWritten:"Written and confirmed.", mbA:"Address", mbV:"Value", mbS:"Signed", mbF:"Float with next", mbHint:"RS485 needs a converter between A9/A10 and the bus that switches direction by itself. Addresses count from 0: register 40001 in a manual is address 0 here. Some devices need the format 8E1.",
+  mb_silent:"The device does not answer. Check device number, baud rate, format and whether A and B are swapped.", mb_garbled:"The answer is damaged. Check baud rate, format and wires.", mb_other:"Another device answered.", mb_refused:"The device refuses: {why}", mbe1:"It does not know this function.", mbe2:"This address does not exist.", mbe3:"The value or count is not allowed.", mbe4:"An error occurred in the device.", mbe6:"It is busy.", mbe0:"Code {n}.",
+  gpsNone:"No GPS data yet. Connect TX of the module to A10. Most modules send at 9600 baud.", gpsPos:"Position", gpsTime:"Time (UTC)", gpsSats:"Satellites", gpsAlt:"Altitude", gpsSpeed:"Speed", gpsWait:"Data is arriving, but no position yet. Outdoors this often takes a minute.",
+  wireTitle:"Find and use 1-Wire devices", owTemp:"Measure temperature", owBits:"Resolution", owBitsNow:"The resolution is {n} bits.", owTempHint:"Measures all temperature sensors on the line. The resolution is for the device chosen above and is kept without power.", owSwitchHint:"An output that is on pulls the pin to GND.", owOn:"Switch on", owOff:"Switch off", owPick:"Scan for devices first and choose one.", owFound:"{n} found. Chosen: {name}.", owBytesHint:"The device chosen above is addressed before your bytes; without a choice all are (0xCC).", owUnknown:"Device", owLive:"Keep measuring", wireHint:"Data to B9, plus 3.3 V and GND. The sensor needs a pull-up of about 4.7 kΩ between data and 3.3 V.", owNone:"No device answered.", sensor:"Device", temp:"Temperature", noTemp:"no reading",
+  voltTitle:"Voltage at A0 and A1", window:"Time window", pause:"Pause", resume:"Continue", voltHint:"Apply 3.3 V at most. Open inputs show random values. Meant for slow changes; use the logic analyzer for fast signals.",
+  pinTitle:"Set and read pins", low:"Low", high:"High", read:"Read", pinUsed:"used by {mode}", reads:"reads {v}", pinHint:"High is 3.3 V. Changing the mode, for example from I2C to SPI, switches off all pins set here.", rawLabel:"Command",
+  not_connected:"The BusPill is not connected.", timeout:"The BusPill does not answer. Unplug it and plug it in again.", busy:"A read is still running. Wait for it or cancel it.", line:"The command is too long or has characters the BusPill does not know.", bytes:"“{detail}” is not a byte. Use 0 to 255, 0x00 to 0xFF or \"text\".", range:"A value is out of range.", nack:"The device did not answer. Check address and wires.", garbled:"The data is damaged. Check wires and pull-ups.", other_chip:"There is a different chip ({detail}).", stopped:"Cancelled.", incomplete:"Not all data arrived. Try again.", terminal_closed:"Open the connection first.", file:"Cannot write the file: {detail}",
+  e_bus:"There is no voltage on the I2C bus. Does the device have power and pull-ups? Otherwise switch on the internal ones.", e_line:"There is no voltage on the data line. Add a pull-up of 4.7 kΩ or switch on the internal one.", e_flash:"No flash chip answered. Check supply, GND and whether MISO and MOSI are swapped.", e_clock:"A device holds the clock line. Disconnect its supply for a moment.", e_answer:"The answer was garbled. Check wires and pull-up.", device:"The BusPill says: {detail}" } };
+const DEVICES = {0x1E:"HMC5883L",0x20:"PCF8574, MCP23017",0x23:"BH1750",0x27:"LCD (PCF8574)",0x29:"VL53L0X, TCS34725",0x38:"AHT20, FT6236",0x39:"APDS-9960",0x3C:"OLED (SSD1306, SH1106)",0x3D:"OLED (SSD1306)",0x3F:"LCD (PCF8574A)",0x40:"INA219, INA226, PCA9685, SHT21",0x44:"SHT3x, SHT4x",0x48:"ADS1115, TMP102, PCF8591",0x50:"EEPROM 24Cxx",0x53:"ADXL345",0x57:"EEPROM, MAX30102",0x5A:"MLX90614, CCS811",0x68:"DS3231, DS1307, MPU-6050",0x69:"MPU-6050",0x70:"HT16K33, TCA9548A",0x76:"BME280, BMP280",0x77:"BME280, BMP180"};
+const TABS = [["gen","--gen"],["i2c","--i2c"],["spi","--spi"],["uart","--uart"],["wire","--wire"],["pins","--pins"]];
+const $ = id => document.getElementById(id), all = q => document.querySelectorAll(q);
+const load = (k, d) => localStorage.getItem(k) ?? d, hex = (n, w = 2) => n.toString(16).toUpperCase().padStart(w, "0");
+let lang = load("lang", navigator.language.startsWith("de") ? "de" : "en"), tab = "gen", shape = "square", st = {status:"searching", mode:"HiZ", pins:{}, weak:{}}, busy = 0;
+const t = (k, v = {}) => T[lang][k].replace(/\{(\w+)\}/g, (_, n) => v[n]);
+const num = n => n.toLocaleString(lang === "de" ? "de-CH" : "en-US", {maximumFractionDigits: 2});
+const size = n => n >= 1048576 ? num(n / 1048576) + " MB" : n >= 1024 ? num(n / 1024) + " KB" : n + " Bytes";
+const freq = f => f >= 1e6 ? (f / 1e6).toFixed(f % 1e6 ? 3 : 0) + " MHz" : f >= 1e3 ? num(f / 1e3) + " kHz" : num(f) + " Hz";
+
+/* --- calls to Python --- */
+function say(text) { $("message").hidden = !text; $("message").firstElementChild.textContent = text || ""; }
+function explain(r) {
+  const d = r.detail || "";
+  if (r.error === "device") for (const [part, key] of [["bus low","e_bus"],["line low","e_line"],["no flash","e_flash"],["clock stuck","e_clock"],["bad answer","e_answer"]]) if (d.includes(part)) return t(key);
+  if (r.error === "mb_refused") return t("mb_refused", {why: T[lang]["mbe" + d] || t("mbe0", {n: d})});
+  return T[lang][r.error] ? t(r.error, {detail: d}) : r.error + " " + d;
+}
+async function call(name, ...args) {  // undefined = failed, the message is already shown
+  const r = await window.pywebview.api[name](...args);
+  if (r.error) { say(explain(r)); return undefined; }
+  return r.ok;
+}
+async function act(name, ...args) {  // started by a click: one at a time
+  if (busy) return undefined;
+  busy++; say(""); document.body.style.cursor = "progress";
+  try { return await call(name, ...args); } finally { busy--; document.body.style.cursor = ""; update(); }
+}
+
+/* --- board --- */
+const LEFT = ["GND","GND","3V3","RST","B11","B10","B1","B0","A7","A6","A5","A4","A3","A2","A1","A0","C15","C14","C13","VB"];
+const RIGHT = ["B12","B13","B14","B15","A8","A9","A10","A11","A12","A15","B3","B4","B5","B6","B7","B8","B9","5V","GND","3V3"];
+const ROLE = {A9:["TX","uart"],A10:["RX","uart"],A15:["CS","spi"],B3:["SCK","spi"],B4:["MISO","spi"],B5:["MOSI","spi"],B6:["SCL","i2c"],B7:["SDA","i2c"],B8:["EN","pins"],B9:["DQ","wire"],A0:["A0","gen"],A1:["A1","pins"]};
+const MODE_TAB = {UART:"uart", I2C:"i2c", SPI:"spi", "1WIRE":"wire"};
+const PINS = ["A0","A1","B8","B9","A9","A10","A15","B3","B4","B5","B6","B7"];
+function drawBoard() {
+  const y = n => 60 - 2.72 * n, power = {"5V":"#d8433b","3V3":"#b8690a",GND:"#000"};
+  let s = `<rect x="6" y="0" width="22" height="59.5" rx="1" fill="var(--pcb)"/><rect x="12.5" y="54" width="9" height="7" rx=".7" fill="#c3ced6"/>
+    <rect x="12.9" y="31" width="7.8" height="7.8" rx=".5" transform="rotate(45 16.8 34.9)" fill="#18222b"/><text x="16.8" y="35.6" text-anchor="middle" fill="#8ea2b2">STM32</text>
+    <rect x="13.5" y="46" width="7" height="2.8" rx="1.4" fill="#c3ced6"/><text x="17" y="58.5" text-anchor="middle" fill="#14202b">USB</text>
+    ${[13.2,15.7,18.3,20.8].map(x => `<rect x="${x - .6}" y="-2.5" width="1.2" height="5" fill="#d9c069"/>`).join("")}`;
+  [[LEFT, 7.6, -1], [RIGHT, 26.4, 1]].forEach(([list, x, side]) => list.forEach((name, i) => {
+    const r = ROLE[name], yy = y(i + 1), lx = side > 0 ? 29 : -1.6;
+    s += `<circle cx="${x}" cy="${yy}" r=".85" fill="#d9c069"/><circle cx="${x}" cy="${yy}" r=".4" fill="#14202b"/>`;
+    if (r) s += `<g class="pin" data-pin="${name}" tabindex="0" role="button" aria-label="${name} ${r[0]}"><rect class="pill" x="${lx}" y="${yy - 1.2}" width="6.6" height="2.4" rx=".6" fill="var(--${r[1] === "pins" ? "pins" : r[1]})"/><text x="${lx + 3.3}" y="${yy + .72}" text-anchor="middle" fill="#fff">${r[0]}</text><text x="${side > 0 ? 24.9 : 9.1}" y="${yy + .72}" text-anchor="${side > 0 ? "end" : "start"}" fill="#dfe9f1" style="font-size:1.75px">${name}</text></g>`;
+    else if (side > 0 && power[name]) s += `<rect x="${lx}" y="${yy - 1.2}" width="6.6" height="2.4" rx=".6" fill="${power[name]}"/><text x="${lx + 3.3}" y="${yy + .72}" text-anchor="middle" fill="#fff">${name}</text>`;
+  }));
+  $("board").innerHTML = s;
+  all("#board .pin").forEach(g => { const go = () => show(ROLE[g.dataset.pin][1]); g.onclick = go; g.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } }; });
+}
+
+/* --- state from Python --- */
+function update() {
+  const on = st.status === "connected", d = {port: st.port, version: st.version};
+  $("state").textContent = t(st.status, d);
+  $("connect").textContent = t(st.status === "paused" ? "connect" : "disconnect");
+  $("alloff").disabled = !on;
+  all("#sheet button:not([data-local]), #raw, #rawForm button").forEach(b => b.disabled = !on);
+  all("#board .pin").forEach(g => {
+    const name = g.dataset.pin, set = st.pins["P" + name], live = on && name === "A0" && st.generator, used = on && (!st.standby && MODE_TAB[st.mode] === ROLE[name][1] || live || set !== undefined || (tab === "pins" && ROLE[name][0][0] === "A"));
+    g.classList.toggle("off", !used); g.classList.toggle("live", !!live);
+    g.querySelectorAll("text")[0].textContent = live ? "∿ A0" : set !== undefined ? (set ? "HIGH" : "LOW") : ROLE[name][0];
+  });
+  const g = on && st.generator;
+  $("genState").textContent = g ? t("genRuns", {hz: num(g.hz) + " Hz " + t(g.shape)}) : t("genIdle");
+  $("genGo").textContent = t(g ? "genOn" : "genGo"); $("genGo").disabled = !on || !!g; $("genOff").disabled = !g;
+  $("termGo").textContent = t(on && st.bridge ? "termClose" : "termOpen"); all("#sendForm button, #sendText").forEach(e => e.disabled = !(on && st.bridge));
+  all("[data-weak]").forEach(c => { c.checked = !!st.weak[c.dataset.weak]; c.disabled = !on; });
+  const job = st.job; $("dumpBar").hidden = $("dumpStop").hidden = !job; $("dumpSave").hidden = !!job;
+  if (job) {
+    $("dumpBar").value = job.done / job.total; jobStart ||= {at: Date.now(), done: job.done};
+    const rate = (job.done - jobStart.done) / (Date.now() - jobStart.at) * 1000, left = rate > 0 ? Math.ceil((job.total - job.done) / rate) : NaN;
+    $("dumpState").textContent = t("saving", {done: size(job.done), total: size(job.total), left: left >= 0 ? (left > 90 ? Math.round(left / 60) + " min" : left + " s") : "…"});
+  } else jobStart = null;
+  $("rawLabel").textContent = (st.mode === "HiZ" || st.bridge ? "BusPill" : st.mode) + ">";
+  drawPins();
+}
+let jobStart = null, logSeen = 0, uartSeen = 0, rx = [], before = "";
+async function poll() {
+  try {
+    const s = await window.pywebview.api.poll(logSeen, uartSeen);
+    st = s; uartSeen = s.uartCount;
+    for (const [n, kind, text] of s.log) {
+      logSeen = n; const line = document.createElement("div"), b = document.createElement("b");
+      if (kind === ">") { b.textContent = "> " + text; line.append(b); } else line.textContent = text;
+      if (kind === "!" || /error|^(unknown|no )/.test(text)) line.className = "bad";
+      $("lines").append(line);
+    }
+    while ($("lines").childElementCount > 400) $("lines").firstChild.remove();
+    if (s.log.length) $("lines").scrollTop = 1e9;
+    if (s.uart) { const raw = atob(s.uart); rx.push(...Uint8Array.from(raw, c => c.charCodeAt(0))); atReceive(raw); if (rx.length > 60000) rx = rx.slice(-50000); drawTerm(); }
+    if (s.jobResult) { const r = s.jobResult; $("dumpState").textContent = r.error ? t("savedPart", {done: size(r.done), path: r.path}) : t("saved", r); if (r.error && r.error !== "stopped") say(explain(r)); }
+    const now = JSON.stringify([s.status, s.port, s.mode, s.standby, s.bridge, s.generator, s.pins, s.weak, s.job]);
+    if (now !== before) { before = now; if (!busy) update(); }
+  } finally { setTimeout(poll, 100); }
+}
+
+/* --- tabs and language --- */
+function show(name) {
+  tab = name; document.documentElement.style.setProperty("--f", `var(${TABS.find(x => x[0] === name)[1]})`);
+  all("nav button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === name));
+  all("#sheet > section").forEach(s => s.hidden = s.id !== "p-" + name);
+  $("sheet").scrollTop = 0; say(""); update(); drawWave(); drawOled(); sense.draw(); drawOw(); drawVolts();
+}
+function words() {
+  document.documentElement.lang = lang;
+  document.querySelector("nav").innerHTML = TABS.map(([n, c]) => `<button role="tab" data-tab="${n}" style="--c:var(${c})">${t(n)}</button>`).join("") + `<select aria-label="Sprache / Language"><option value="de">Deutsch<option value="en">English</select>`;
+  all("nav button").forEach(b => b.onclick = () => show(b.dataset.tab));
+  const sel = document.querySelector("nav select"); sel.value = lang; sel.onchange = () => { lang = sel.value; localStorage.setItem("lang", lang); words(); };
+  all("[data-t]").forEach(e => e.textContent = t(e.dataset.t));
+  all(".shapes button").forEach(b => b.lastElementChild.textContent = t(b.dataset.shape));
+  $("voltPause").textContent = t(voltsOn ? "pause" : "resume"); drawGrid(); drawKinds(); drawModbus(); drawAt(); show(tab); setShape(shape);
+}
+
+/* --- chart: one drawing function for voltage, temperature and the generator preview --- */
+const SERIES = ["#2a78d6", "#1baf7a", "#eda100", "#008300", "#4a3aa7", "#e34948", "#e87ba4", "#eb6834"];
+function chart(cv, lines, {x0, x1, y0, y1, xText, yText, ticks = 4}) {
+  const w = cv.clientWidth, h = +(cv.dataset.h ||= cv.getAttribute("height")), k = devicePixelRatio || 1; if (!w) return;
+  cv.width = w * k; cv.height = h * k; cv.style.height = h + "px";
+  const c = cv.getContext("2d"), L = 52, R = 14, Tp = 10, B = 26, X = x => L + (x - x0) / (x1 - x0) * (w - L - R), Y = y => h - B - (y - y0) / (y1 - y0) * (h - Tp - B);
+  c.scale(k, k);
+  c.font = "14px Bahnschrift, sans-serif"; c.lineWidth = 1; c.strokeStyle = "#dde4e9"; c.fillStyle = "#4a5b69"; c.textBaseline = "middle"; c.textAlign = "right";
+  for (let i = 0; i <= ticks; i++) { const y = y0 + (y1 - y0) * i / ticks; c.beginPath(); c.moveTo(L, Y(y)); c.lineTo(w - R, Y(y)); c.stroke(); c.fillText(yText(y), L - 8, Y(y)); }
+  c.textBaseline = "alphabetic"; for (let i = 0; i <= 4; i++) { c.textAlign = i === 0 ? "left" : i === 4 ? "right" : "center"; const x = x0 + (x1 - x0) * i / 4; c.fillText(xText(x), X(x), h - 6); }
+  c.save(); c.beginPath(); c.rect(L, 0, w - L - R, h - B + 2); c.clip(); c.lineWidth = 2; c.lineJoin = "round";
+  for (const l of lines) { c.strokeStyle = l.color; c.beginPath(); let up = true; for (const [x, y] of l.points) { if (y === null) { up = true; continue; } up ? c.moveTo(X(x), Y(y)) : c.lineTo(X(x), Y(y)); up = false; } c.stroke(); }
+  c.restore();
+  if (cv.mouse !== undefined && cv.mouse >= L && cv.mouse <= w - R && lines.some(l => l.name)) {  // values under the mouse
+    const x = x0 + (cv.mouse - L) / (w - L - R) * (x1 - x0), at = X(x); c.strokeStyle = "#8194a2"; c.lineWidth = 1; c.beginPath(); c.moveTo(at, Tp); c.lineTo(at, h - B); c.stroke();
+    const rows = lines.map(l => { let b = null; for (const p of l.points) if (p[1] !== null && (!b || Math.abs(p[0] - x) < Math.abs(b[0] - x))) b = p; return b && [l, b]; }).filter(Boolean);
+    if (rows.length) { const text = rows.map(([l, p]) => `${l.name}  ${l.show(p[1])}`), bw = Math.max(...text.map(s => c.measureText(s).width)) + 34, bx = at + bw + 12 > w ? at - bw - 8 : at + 8;
+      c.fillStyle = "#14202b"; c.fillRect(bx, Tp, bw, rows.length * 20 + 10); c.textAlign = "left"; rows.forEach(([l, p], i) => { c.fillStyle = l.color; c.fillRect(bx + 9, Tp + 11 + i * 20, 9, 9); c.fillStyle = "#fff"; c.fillText(text[i], bx + 25, Tp + 20 + i * 20); c.beginPath(); c.fillStyle = l.color; c.arc(X(p[0]), Y(p[1]), 4, 0, 7); c.fill(); }); }
+  }
+}
+
+/* --- generator --- */
+const top10 = () => Math.log10(shape === "square" ? 8e6 : 1e4);
+all(".shapes")[0].innerHTML = [["square","M2 36V6h24v30h24V6h24v30h24"],["sine","M2 21C12-4 16-4 26 21S40 46 50 21 64-4 74 21 88 46 98 21"],["tri","M2 36 26 6 50 36 74 6 98 36"],["saw","M2 36 34 6V36L66 6V36L98 6V36"]].map(([n, d]) => `<button data-shape="${n}"><svg viewBox="0 0 100 42" preserveAspectRatio="xMidYMid meet"><path d="${d}"/></svg><span></span></button>`).join("");
+all(".shapes button").forEach(b => b.onclick = () => { setShape(b.dataset.shape); live(); });
+function setShape(s) {
+  shape = s; all(".shapes button").forEach(b => b.setAttribute("aria-pressed", b.dataset.shape === s)); all(".duty").forEach(e => e.hidden = s !== "square");
+  $("hz").max = 10 ** top10(); if (+$("hz").value > +$("hz").max) $("hz").value = $("hz").max;
+  $("genHint").textContent = t(s === "square" ? "hintSquare" : "hintWave"); slide(); drawWave();
+}
+const slide = () => $("hzSlide").value = Math.log10(Math.max(1, +$("hz").value)) / top10() * 1000;
+function drawWave() {
+  const f = Math.max(1, +$("hz").value || 1), span = 2.5 / f, d = +$("duty").value / 100, unit = span < 1e-3 ? [1e6, "µs"] : span < 1 ? [1e3, "ms"] : [1, "s"], pts = [];
+  if (shape === "square") for (let i = 0; i < 3; i++) pts.push([i / f, 0], [i / f, 3.3], [(i + d) / f, 3.3], [(i + d) / f, 0]);
+  else for (let i = 0; i <= 500; i++) { const x = i / 200, p = x % 1; pts.push([x / f, 3.3 * (shape === "sine" ? .5 + .5 * Math.sin(2 * Math.PI * p) : shape === "tri" ? 1 - Math.abs(2 * p - 1) : p)]); }
+  chart($("wave"), [{color: getComputedStyle(document.documentElement).getPropertyValue("--gen"), points: pts}], {x0: 0, x1: span, y0: 0, y1: 3.3, ticks: 2, xText: x => num(+(x * unit[0]).toPrecision(3)) + " " + unit[1], yText: y => y.toFixed(y ? 2 : 0) + " V"});
+}
+const genArgs = () => [Math.min(+$("hz").max, Math.max(1, Math.round(+$("hz").value) || 1)), shape, Math.min(99, Math.max(1, Math.round(+$("duty").value) || 50))];
+let liveTimer; function live() { clearTimeout(liveTimer); if (st.generator) liveTimer = setTimeout(async () => { const g = await call("generate", ...genArgs()); if (g) { st.generator = g; update(); } }, 120); }
+$("hzSlide").oninput = () => { const v = 10 ** ($("hzSlide").value / 1000 * top10()), m = 10 ** Math.max(0, Math.floor(Math.log10(v)) - 1); $("hz").value = Math.round(v / m) * m; drawWave(); live(); };
+$("hz").oninput = () => { slide(); drawWave(); live(); };
+$("dutySlide").oninput = () => { $("duty").value = $("dutySlide").value; drawWave(); live(); };
+$("duty").oninput = () => { $("dutySlide").value = $("duty").value; drawWave(); live(); };
+$("genGo").onclick = async () => { const a = genArgs(); $("hz").value = a[0]; const g = await act("generate", ...a); if (g) { st.generator = g; update(); } };
+$("genOff").onclick = async () => { if (await act("generator_off") !== undefined) { st.generator = null; update(); } };
+
+/* --- I2C --- */
+let found = null, address = 0x3C;
+function drawGrid() {
+  let s = "<span></span>" + [...Array(16).keys()].map(i => `<span>${hex(i, 1)}</span>`).join("");
+  for (let r = 0; r < 8; r++) { s += `<span>${r}0</span>`; for (let c = 0; c < 16; c++) { const a = r * 16 + c; s += a < 8 || a > 0x77 ? "<span></span>" : `<button data-local data-a="${a}" class="${found?.includes(a) ? "found" : ""}" aria-pressed="${a === address}">${hex(a)}</button>`; } }
+  $("addresses").innerHTML = s; all("#addresses button").forEach(b => b.onclick = () => choose(+b.dataset.a));
+  $("addr").innerHTML = [...Array(112).keys()].map(i => i + 8).map(a => `<option value="${a}" ${a === address ? "selected" : ""}>0x${hex(a)}`).join("");
+  $("scanHint").textContent = (found === null ? t("noScan") : found.length ? t("found", {n: found.length}) : t("found0")) + (DEVICES[address] && found?.includes(address) ? " " + t("maybe", {a: "0x" + hex(address), what: DEVICES[address]}) : "");
+}
+$("addr").onchange = () => choose(+$("addr").value);
+$("scan").onclick = async () => { const r = await act("i2c_scan"); found = r ?? null; if (r?.length && !r.includes(address)) choose(r[0]); else drawGrid(); };
+
+/* which device: those usual at the address come first */
+const span = (a, n) => [...Array(n).keys()].map(i => a + i);
+const KINDS = [["oled", "", [0x3C, 0x3D]], ["bme280", "BME280, BMP280", [0x76, 0x77]], ["sht3x", "SHT30, SHT31, SHT35", [0x44, 0x45]], ["sht4x", "SHT40, SHT41, SHT45", [0x44, 0x45]], ["aht20", "AHT20, AHT21", [0x38]], ["lm75", "LM75, TMP102", span(0x48, 8)],
+  ["ads1115", "ADS1115", span(0x48, 4)], ["ina219", "INA219", span(0x40, 16)], ["ina226", "INA226", span(0x40, 16)], ["bh1750", "BH1750", [0x23, 0x5C]], ["ds3231", "DS3231", [0x68]], ["ds1307", "DS1307", [0x68]], ["mpu6050", "MPU-6050, MPU-6500", [0x68, 0x69]], ["pcf8574", "PCF8574", [...span(0x20, 8), ...span(0x38, 8)]]];
+const FIRST = {0x40: "ina219", 0x48: "ads1115", 0x3C: "oled", 0x3D: "oled", 0x38: "aht20"};
+let kind = "oled", pcf = 255;
+function choose(a) { address = a; const fits = KINDS.filter(k => k[2].includes(a)).map(k => k[0]); if (!fits.includes(kind)) pick(FIRST[a] || fits[0] || "bytes"); else { sense.clear(); pcf = 255; } drawGrid(); drawKinds(); }
+function pick(k) { kind = k; $("senseLive").checked = false; pcf = 255; sense.clear(); drawKinds(); }
+function drawKinds() {
+  const option = ([k, name]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${name || t("kOled")}`, fits = KINDS.filter(k => k[2].includes(address));
+  $("kind").innerHTML = `<option value="bytes" ${kind === "bytes" ? "selected" : ""}>${t("kBytes")}` + (fits.length ? `<optgroup label="${t("kFits", {a: "0x" + hex(address)})}">${fits.map(option).join("")}</optgroup>` : "") + `<optgroup label="${t("kOther")}">${KINDS.filter(k => !fits.includes(k)).map(option).join("")}</optgroup>`;
+  $("i2cBytes").hidden = kind !== "bytes"; $("i2cOled").hidden = kind !== "oled"; $("i2cSensor").hidden = ["bytes", "oled"].includes(kind);
+  $("shuntL").hidden = !kind.startsWith("ina"); $("clockSet").hidden = !["ds3231", "ds1307"].includes(kind);
+  $("senseHint").textContent = (kind === "mpu6050" ? t("senseMpu") : kind === "ads1115" ? t("senseAds") : kind === "pcf8574" ? t("sensePcf") : "") + (["pcf8574", "ds1307"].includes(kind) ? "" : t("sensePick"));
+  sense.draw();
+}
+$("kind").onchange = () => pick($("kind").value);
+
+/* a table of readings and the curve of those with the same unit; also used for 1-Wire */
+function meter(table, canvas, button) {
+  let rows = [], past = [], unit = null;
+  const m = {
+    clear() { rows = []; past = []; unit = null; m.draw(); },
+    add(r) { rows = r; if (!rows.some(x => x.unit === unit)) unit = rows.find(x => x.unit)?.unit ?? null; past.push({at: Date.now(), v: Object.fromEntries(r.filter(x => x.unit && x.value !== null).map(x => [x.name, x.value]))}); past = past.slice(-1800); m.draw(); },
+    draw() {
+      const shown = rows.filter(x => x.unit && x.unit === unit).slice(0, 8), color = x => SERIES[shown.indexOf(x)];
+      table.innerHTML = rows.length ? "<table>" + rows.map((x, i) => `<tr ${x.unit ? `data-i="${i}"` : ""}><td><i style="background:${color(x) || "transparent"}"></i>${m.label(x)}<td>${x.value === null ? t(x.unit ? "noTemp" : "clockNone") : x.unit ? num2(x.value, x.digits) + " " + x.unit : typeof x.value === "number" ? t(x.value ? "high" : "low") : x.value}${button ? button(x, i) : ""}</tr>`).join("") + "</table>" : "";
+      canvas.hidden = past.length < 2 || !shown.length; if (canvas.hidden) return;
+      const now = past.at(-1).at, v = past.flatMap(p => shown.map(x => p.v[x.name]).filter(y => y !== undefined)); if (!v.length) { canvas.hidden = true; return; }
+      const lo = Math.min(...v), hi = Math.max(...v), d = shown[0].digits, pad = Math.max(10 ** -d * 4, (hi - lo) * .1), step = Math.max(1, Math.floor(past.length / 900));
+      chart(canvas, shown.map((x, i) => ({name: m.label(x, true), color: SERIES[i], show: y => num2(y, x.digits) + " " + unit, points: past.filter((_, k) => k % step === 0 || k === past.length - 1).map(p => [(p.at - now) / 1000, p.v[x.name] ?? null])})),
+        {x0: Math.min(-10, (past[0].at - now) / 1000), x1: 0, y0: lo - pad, y1: hi + pad, xText: x => num(Math.round(x * 10) / 10) + " s", yText: y => num2(y, hi - lo + 2 * pad >= 20 ? 0 : Math.min(3, d))});
+    },
+    label: x => { const [a, b] = x.name.split(" "); return T[lang]["v_" + a] ? t("v_" + a) + (b ? " " + b : "") : x.name; }
+  };
+  table.onclick = e => { const row = e.target.closest("tr[data-i]"); if (row && !e.target.closest("button")) { unit = rows[row.dataset.i].unit; m.draw(); } };
+  canvas.onmousemove = e => { canvas.mouse = e.offsetX; m.draw(); }; canvas.onmouseleave = () => { canvas.mouse = undefined; m.draw(); };
+  return m;
+}
+const num2 = (v, d) => v.toLocaleString(lang === "de" ? "de-CH" : "en-US", {minimumFractionDigits: d, maximumFractionDigits: d});
+const sense = meter($("senseTable"), $("senseChart"), (x, i) => kind === "pcf8574" ? `<td><button data-pin="${i}">${t(pcf >> i & 1 ? "low" : "high")}</button>` : "");
+async function readSensor(quietly) {
+  const k = kind, a = address, r = await (quietly ? call : act)("sensor", k, a, +$("shunt").value > 0 ? +$("shunt").value : .1, !quietly);
+  if (!r) { $("senseLive").checked = false; return; }
+  if (k === kind && a === address) sense.add(r.map(([name, value, unit, digits]) => ({name, value, unit, digits})));
+}
+$("sense").onclick = () => readSensor(false);
+$("clockSet").onclick = async () => { if (await act("set_clock", address, kind) !== undefined) readSensor(false); };
+$("senseTable").addEventListener("click", async e => { const p = e.target.dataset.pin; if (p === undefined) return; pcf ^= 1 << p; if (await act("expander", address, pcf) === undefined) pcf ^= 1 << p; else readSensor(false); });
+(async function loop() { if ($("senseLive").checked && tab === "i2c" && st.status === "connected" && !busy) await readSensor(true); setTimeout(loop, 1000); })();
+all("[data-weak]").forEach(c => c.onchange = () => act("weak", c.dataset.weak, c.checked));
+const dump = (bytes, at = 0) => { let s = ""; for (let i = 0; i < bytes.length; i += 16) { const r = bytes.slice(i, i + 16); s += (bytes.length > 16 ? hex(at + i, 6) + "  " : "") + r.map(b => hex(b)).join(" ").padEnd(bytes.length > 16 ? 50 : 0) + (bytes.length > 16 ? "" : "   ") + r.map(b => b > 31 && b < 127 ? String.fromCharCode(b) : ".").join("") + "\n"; } return s.trimEnd(); };
+$("i2cForm").onsubmit = async e => { e.preventDefault(); const r = await act("i2c_transfer", address, $("i2cW").value, $("i2cN").value || 0); if (r) $("i2cOut").textContent = !r.ack ? t("nackOut") : r.read.length ? dump(r.read) : t("okOut"); };
+function drawOled() {
+  const small = $("oledKind").value === "ssd1306-32", cv = $("oled"); cv.height = small ? 32 : 64; const c = cv.getContext("2d", {willReadFrequently: true}), px = Math.max(8, +$("oledSize").value || 8), rows = $("oledText").value.split("\n");
+  c.fillStyle = "#000"; c.fillRect(0, 0, 128, 64); c.fillStyle = "#fff"; c.font = `600 ${px}px Bahnschrift, sans-serif`; c.textAlign = "center"; c.textBaseline = "middle";
+  rows.forEach((r, i) => c.fillText(r, 64, cv.height / 2 + (i - (rows.length - 1) / 2) * px * 1.05 + 1));
+  const im = c.getImageData(0, 0, 128, cv.height), pages = [];
+  for (let p = 0; p < cv.height / 8; p++) pages.push(Array.from({length: 128}, (_, x) => { let b = 0; for (let k = 0; k < 8; k++) if (im.data[((p * 8 + k) * 128 + x) * 4] > 110) b |= 1 << k; return b; }));
+  for (let y = 0; y < cv.height; y++) for (let x = 0; x < 128; x++) { const on = pages[y >> 3][x] >> (y & 7) & 1, i = (y * 128 + x) * 4; im.data.set(on ? [190, 232, 255, 255] : [5, 8, 10, 255], i); }
+  c.putImageData(im, 0, 0); return pages;
+}
+for (const e of ["oledText", "oledSize", "oledKind"]) $(e).oninput = drawOled;
+$("oledGo").onclick = () => act("oled", address, $("oledKind").value, drawOled());
+
+/* --- SPI --- */
+$("flash").onclick = async () => { const r = await act("spi_flash"); $("flashId").textContent = ""; if (r) { const id = r[0].map(b => hex(b)).join(" "); $("flashId").textContent = r[1] ? t("flashIs", {id, size: size(r[1])}) : t("flashUnknown", {id}); if (r[1]) { $("dumpAt").value = 0; $("dumpN").value = Math.min(r[1], 0x1000000); } } };
+$("dumpShow").onclick = async () => { const at = +$("dumpAt").value, n = +$("dumpN").value, r = await act("spi_read", at, Math.min(n, 4096)); if (r) { $("dumpOut").textContent = dump(r, at); $("dumpState").textContent = n > 4096 ? t("showMax") : ""; } };
+$("dumpSave").onclick = () => act("spi_save", $("dumpAt").value, $("dumpN").value); $("dumpStop").onclick = () => call("stop");
+$("spiForm").onsubmit = async e => { e.preventDefault(); const r = await act("spi_transfer", $("spiW").value, $("spiN").value || 0, $("duplex").checked); if (r) $("spiOut").textContent = r.length ? dump(r) : t("doneOut"); };
+
+/* --- UART --- */
+function drawTerm() { const e = $("term"), end = e.scrollTop + e.clientHeight > e.scrollHeight - 30; e.textContent = $("hex").checked ? dump(rx.slice(-8000)) : new TextDecoder().decode(Uint8Array.from(rx)).replace(/\r\n?/g, "\n").replace(/[^\n\t\x20-\x7e\u00a0-\uffff]/g, "·"); if (end) e.scrollTop = 1e9; drawGps(); }
+$("hex").onchange = drawTerm; $("termClear").onclick = () => { rx = []; drawTerm(); };
+$("termGo").onclick = async () => { const open = !st.bridge; if (await act("terminal", open ? +$("baud").value : 0, $("form").value) !== undefined) { st.bridge = open; update(); if (open && $("protocol").value === "text") $("sendText").focus(); } };
+$("sendForm").onsubmit = async e => { e.preventDefault(); const end = $("ending").value, text = $("sendText").value;
+  if ($("protocol").value === "at" && /^at/i.test(text)) { if (await at(text.trim())) $("sendText").value = ""; return; }
+  if (await call("send", $("sendText").value, end === "bytes" ? "" : end, end === "bytes") !== undefined) { $("sendText").value = ""; say(""); } };
+$("baud").onchange = $("form").onchange = () => { if (st.bridge) act("terminal", +$("baud").value, $("form").value); };
+$("protocol").onchange = () => {
+  const p = $("protocol").value; $("modbus").hidden = p !== "modbus"; $("terminal").hidden = p === "modbus"; $("gps").hidden = p !== "gps"; $("at").hidden = p !== "at"; atPending = null; atSearch = false; drawAt(); $("sendForm").hidden = p === "gps"; $("mbLive").checked = false; scanning = false;
+  const baud = p === "text" || p === "at" ? $("baud").value : 9600; if (+$("baud").value !== +baud) { $("baud").value = baud; $("baud").onchange(); } drawGps();
+};
+
+/* Modbus */
+let mbRows = null, scanning = false, mbIds = null;
+const mbWrites = () => +$("mbFunction").value > 4;
+function drawModbus() {
+  $("mbScan").textContent = scanning ? t("mbScanning", {a: scanning}) : t("mbScan");
+  $("mbFound").innerHTML = mbIds === null ? "" : mbIds.length ? t("mbFound", {list: mbIds.map(i => `<button data-id="${i}" style="padding:2px 10px">${i}</button>`).join(" ")}) : scanning ? "" : t("mbNone");
+  const o = $("mbOut"); if (!mbRows) { o.textContent = ""; return; }
+  if (!mbRows.v.length) { o.textContent = t("mbWritten"); return; }
+  const f = new DataView(new ArrayBuffer(4)), bits = mbRows.fn < 3;
+  o.innerHTML = `<table class="data"><tr><th>${t("mbA")}<th>${t("mbV")}${bits ? "" : `<th>Hex<th>${t("mbS")}<th>${t("mbF")}`}</tr>` + mbRows.v.map((v, i) => {
+    let fl = ""; if (i + 1 < mbRows.v.length) { f.setUint16(0, v); f.setUint16(2, mbRows.v[i + 1]); const x = f.getFloat32(0), a = Math.abs(x); fl = x === 0 || (a > 1e-4 && a < 1e9) ? +x.toPrecision(7) : "–"; }
+    return `<tr><td>${mbRows.at + i}<td>${v}${bits ? "" : `<td>${hex(v, 4)}<td>${v > 32767 ? v - 65536 : v}<td>${fl}`}</tr>`; }).join("") + "</table>";
+}
+async function modbus(quietly) {
+  const fn = +$("mbFunction").value, at = +$("mbAddress").value, v = await (quietly ? call : act)("modbus", +$("baud").value, $("form").value, $("mbUnit").value, fn, at, mbWrites() ? $("mbValues").value : $("mbCount").value, .6);
+  if (v === undefined) { $("mbLive").checked = false; return; } mbRows = {fn, at, v}; drawModbus();
+}
+$("mbForm").onsubmit = e => { e.preventDefault(); modbus(false); };
+$("mbFunction").onchange = () => { $("mbCountL").hidden = $("mbLiveL").hidden = mbWrites(); $("mbValuesL").hidden = !mbWrites(); $("mbLive").checked = false; };
+$("mbFound").onclick = e => { if (e.target.dataset.id) $("mbUnit").value = e.target.dataset.id; };
+$("mbScan").onclick = async () => {
+  if (scanning) { scanning = false; return; }
+  say(""); mbIds = []; $("mbLive").checked = false;
+  for (scanning = 1; scanning && scanning < 248; scanning++) {
+    drawModbus(); const id = scanning, r = await window.pywebview.api.modbus(+$("baud").value, $("form").value, id, 3, 0, 1, .15);
+    if (!r.error || ["mb_refused", "mb_garbled"].includes(r.error)) mbIds.push(id);
+    else if (r.error !== "mb_silent" && r.error !== "mb_other") { say(explain(r)); mbIds = null; break; }
+    if (!scanning || tab !== "uart") { if (!mbIds.length) mbIds = null; break; }  // cancelled: nothing to say
+  }
+  scanning = false; drawModbus();
+};
+(async function loop() { if ($("mbLive").checked && tab === "uart" && st.status === "connected" && !busy && !scanning) await modbus(true); setTimeout(loop, 1000); })();
+
+/* AT commands (Hayes) */
+const AT = { modem: ["AT", "ATI", "AT+CPIN?", "AT+CSQ", "AT+CREG?", "AT+COPS?", "AT+CGSN", "AT+CMEE=1"], esp: ["AT", "AT+GMR", "AT+CWMODE?", "AT+CWLAP", "AT+CWJAP?", "AT+CIFSR", "AT+RST"], hc05: ["AT", "AT+VERSION?", "AT+NAME?", "AT+ADDR?", "AT+UART?", "AT+ROLE?", "AT+STATE?"] };
+let atPending = null, atSearch = false;
+function drawAt() {
+  const set = $("atSet").value; $("atQuick").innerHTML = AT[set].map(c => `<button class="data">${c}</button>`).join(""); $("atState").textContent = t("atHint" + set);
+}
+$("atSet").onchange = drawAt;
+async function at(cmd) {
+  if (!st.bridge) { if (await act("terminal", +$("baud").value, $("form").value) === undefined) return false; st.bridge = true; update(); }
+  atPending = {cmd, text: "", at: Date.now()}; $("atState").textContent = t("atWait", {cmd});
+  if (await call("send", cmd, ["bytes", ""].includes($("ending").value) ? "\r\n" : $("ending").value, false) === undefined) { atPending = null; return false; }
+  return true;
+}
+function atReceive(text) {  // a final result code ends the command, everything else is its answer
+  if (!atPending) return;
+  const p = atPending; p.text += text;
+  const end = /(?:^|[\r\n])(OK|ERROR(?::.*)?|FAIL|NO CARRIER|NO ANSWER|NO DIALTONE|BUSY|CONNECT[^\r\n]*|\+CM[ES] ERROR: ?[^\r\n]*)[\r\n]/.exec(p.text), csq = /\+CSQ: ?(\d+)/.exec(p.text);
+  if (!end && !/[\r\n]> ?$/.test(p.text)) return;
+  atPending = null; const cmd = p.cmd; if (!end) { $("atState").textContent = t("atInput", {cmd}); return; }
+  const cme = /\+CME ERROR: ?(\d+)/.exec(end[1]), good = /^(OK|CONNECT)/.test(end[1]);
+  p.ok = good; $("atState").textContent = good ? t("atOk", {cmd, s: ((Date.now() - p.at) / 1000).toFixed(1)}) + (csq ? " " + (+csq[1] < 32 ? t("atSignal", {dbm: 2 * csq[1] - 113}) : t("atNoSignal")) : "")
+    : t("atFail", {cmd, why: end[1] + (cme && T[lang]["cme" + cme[1]] ? " (" + t("cme" + cme[1]) + ")" : "")});
+}
+$("atQuick").onclick = e => { if (e.target.tagName === "BUTTON" && !atSearch) at(e.target.textContent); };
+$("atBaud").onclick = async () => {
+  if (atSearch) return; atSearch = true; say("");
+  for (const baud of [115200, 9600, 38400, 57600, 19200, 4800, 74880, 230400, 460800, 921600]) {
+    if (await call("terminal", baud, $("form").value) === undefined) break;
+    st.bridge = true; $("baud").value = baud; if (!await at("AT")) break; $("atState").textContent = t("atTry", {baud});
+    const p = atPending; for (let i = 0; i < 12 && atPending === p; i++) await new Promise(r => setTimeout(r, 50));
+    if (!atSearch) return;  // another protocol was chosen
+    if (p && p.ok !== undefined) { atSearch = false; $("atState").textContent = t("atFound", {baud}); update(); return; }
+  }
+  atPending = null; atSearch = false; $("atState").textContent = t("atNotFound"); update();
+};
+
+/* GPS: the newest valid sentence of each kind */
+function drawGps() {
+  if ($("protocol").value !== "gps") return;
+  const g = {};
+  for (const line of new TextDecoder().decode(Uint8Array.from(rx.slice(-4000))).split(/\r?\n/)) {
+    const m = /^\$(\w\w(\w{3}),[^*]*)\*([0-9A-F]{2})$/.exec(line); if (!m || [...m[1]].reduce((a, c) => a ^ c.charCodeAt(0), 0) !== parseInt(m[3], 16)) continue;
+    g[m[2]] = m[1].split(",");
+  }
+  const deg = (v, side) => { const n = Math.floor(v / 100) + (v % 100) / 60; return (/[SW]/.test(side) ? -n : n).toFixed(6); }, a = g.GGA, c = g.RMC, out = $("gps");
+  if (!a && !c) { out.textContent = t("gpsNone"); return; }
+  const time = (a || c)[1], rows = [], fix = a ? +a[6] > 0 : c[2] === "A", p = a ? a.slice(2, 6) : c.slice(3, 7);
+  if (fix) rows.push(["gpsPos", `${deg(p[0], p[1])}, ${deg(p[2], p[3])}`]);
+  if (time) rows.push(["gpsTime", `${time.slice(0, 2)}:${time.slice(2, 4)}:${time.slice(4, 6)}`]);
+  if (a) rows.push(["gpsSats", +a[7]]); if (a && fix) rows.push(["gpsAlt", num(+a[9]) + " m"]); if (c && fix) rows.push(["gpsSpeed", num(c[7] * 1.852) + " km/h"]);
+  out.innerHTML = `<table>${rows.map(([k, v]) => `<tr><th>${t(k)}<td style="font-size:21px">${v}</tr>`).join("")}</table>${fix ? "" : `<p class="hint">${t("gpsWait")}</p>`}`;
+}
+
+/* --- 1-Wire --- */
+const FAMILY = {"01":"DS2401", "10":"DS18S20", "12":"DS2406", "1D":"DS2423", "22":"DS1822", "23":"DS2433", "26":"DS2438", "28":"DS18B20", "29":"DS2408", "2D":"DS2431", "3A":"DS2413", "3B":"DS1825", "43":"DS28EC20"};
+const OW_KIND = {"28":"ds18b20", "22":"ds18b20", "3B":"ds18b20", "10":"ds18s20", "3A":"ds2413", "2D":"eeprom", "23":"eeprom", "43":"eeprom"};
+let owFound = null, owRom = null, owState = null;
+const owTemps = meter($("owTable"), $("owChart")), owName = id => FAMILY[id.slice(0, 2)] || t("owUnknown") + " " + id.slice(0, 2);
+owTemps.label = (x, short) => short ? "…" + x.name.slice(-5) : `<span class="data">${x.name}</span>`;
+function drawOw() {
+  const k = $("owKind").value; $("owTempP").hidden = !k.startsWith("ds18"); $("owBitsL").hidden = $("owBitsSet").hidden = k !== "ds18b20"; $("owSwitchP").hidden = k !== "ds2413"; $("owMemoryP").hidden = k !== "eeprom"; $("owBytesP").hidden = k !== "bytes";
+  $("owList").innerHTML = (owFound || []).map(d => `<button data-id="${d.id}" aria-pressed="${d.id === owRom}" ${d.id === owRom ? 'class="go"' : ""}>${owName(d.id)} <span class="data">${d.id}</span></button>`).join("");
+  $("owHint").textContent = owFound === null ? t("wireHint") : owFound.length ? t("owFound", {n: owFound.length, name: owName(owRom)}) : t("owNone");
+  $("owSwitch").innerHTML = owState ? "<table>" + ["A", "B"].map((n, i) => `<tr><td>PIO ${n}<td>${t(owState.pins[i] ? "high" : "low")}<td><button data-pio="${i}">${t(owState.on[i] ? "owOff" : "owOn")}</button></tr>`).join("") + "</table>" : "";
+  owTemps.draw();
+}
+function chooseOw(id) { owRom = id; owState = null; $("owLive").checked = false; $("owKind").value = OW_KIND[id.slice(0, 2)] || "bytes"; drawOw(); if ($("owKind").value === "ds18b20") showBits(); }
+async function showBits() { const n = await act("ow_resolution", owRom, null); if (n) $("owBits").value = n; }
+$("owList").onclick = e => { const b = e.target.closest("button"); if (b) chooseOw(b.dataset.id); };
+$("owKind").onchange = () => { $("owLive").checked = false; drawOw(); };
+$("owScan").onclick = async () => { const r = await act("one_wire", false); if (!r) return; owFound = r; if (!r.length) owRom = null; else if (!r.some(d => d.id === owRom)) return chooseOw(r[0].id); drawOw(); };
+async function measure(quietly) {
+  const r = await (quietly ? call : act)("one_wire", true); if (!r) { $("owLive").checked = false; return; }
+  owFound = r; if (!r.some(d => d.id === owRom)) owRom = r.length ? r[0].id : null;
+  owTemps.add(r.filter(d => OW_KIND[d.id.slice(0, 2)]?.startsWith("ds18")).map(d => ({name: d.id, value: d.celsius, unit: "°C", digits: 2}))); drawOw();
+}
+$("owTemp").onclick = () => measure(false);
+$("owBitsSet").onclick = async () => { const n = await act("ow_resolution", owRom, +$("owBits").value); if (n) $("owHint").textContent = t("owBitsNow", {n}); };
+const owSwitch = async on => { const r = await act("ow_switch", owRom, on); if (r) { owState = r; drawOw(); } };
+$("owSwitchRead").onclick = () => owSwitch(null);
+$("owSwitch").onclick = e => { const i = e.target.dataset.pio; if (i !== undefined) owSwitch(owState.on.map((v, k) => k === +i ? !v : v)); };
+$("owMemory").onclick = async () => { if (!owRom) return say(t("owPick")); const r = await act("ow_memory", owRom); if (r) $("owMemoryOut").textContent = dump(r); };
+$("owForm").onsubmit = async e => { e.preventDefault(); const r = await act("ow_transfer", owRom, $("owW").value, $("owN").value || 0); if (r) $("owOut").textContent = r.length ? dump(r) : t("doneOut"); };
+(async function loop() { if ($("owLive").checked && tab === "wire" && st.status === "connected" && !busy) await measure(true); setTimeout(loop, 1000); })();
+
+/* --- voltage and pins --- */
+let volts = [], voltsOn = true;
+function drawVolts() {
+  const last = volts.at(-1), span = +$("span").value; if (tab !== "pins") return;
+  const show = v => v === undefined ? "–" : v === null ? "–" : (v / 1000).toFixed(2) + " V"; $("v0").textContent = show(last?.v[0]); $("v1").textContent = show(last?.v[1]);
+  const now = last?.at ?? 0, shown = volts.filter(p => now - p.at <= span * 1000 + 200), step = Math.max(1, Math.floor(shown.length / 1500));
+  chart($("voltChart"), [0, 1].map(i => ({name: "A" + i, color: SERIES[i], show: y => y.toFixed(3) + " V", points: shown.filter((_, k) => k % step === 0).map(p => [(p.at - now) / 1000, p.v[i] === null ? null : p.v[i] / 1000])})), {x0: -span, x1: 0, y0: 0, y1: 3.3, ticks: 3, xText: x => num(x) + " s", yText: y => y.toFixed(1) + " V"});
+}
+(async function loop() {
+  if (tab === "pins" && voltsOn && st.status === "connected" && !st.bridge && !busy) { const r = await window.pywebview.api.volts(); if (r.ok) { volts.push({at: Date.now(), v: r.ok}); if (volts.length > 9000) volts = volts.slice(-8000); drawVolts(); } }
+  setTimeout(loop, 40);
+})();
+$("span").onchange = drawVolts; $("voltPause").onclick = () => { voltsOn = !voltsOn; $("voltPause").textContent = t(voltsOn ? "pause" : "resume"); };
+const readings = {};
+function drawPins() {
+  const list = document.querySelector(".pinlist");
+  if (!list.childElementCount) { list.innerHTML = PINS.map(p => `<div data-p="${p}"><strong>${p}</strong><em></em><button data-op="a"></button><button data-op="A"></button><button data-op="@"></button></div>`).join("");
+    list.onclick = async e => { const b = e.target.closest("button"); if (!b) return; const p = b.parentElement.dataset.p, v = await act("pin", b.dataset.op, "P" + p); if (v !== undefined) { b.dataset.op === "@" ? readings[p] = v : delete readings[p]; if (b.dataset.op === "@") delete st.pins["P" + p]; else st.pins["P" + p] = v; update(); } }; }
+  for (const row of list.children) { const p = row.dataset.p, set = st.pins["P" + p], mine = MODE_TAB[st.mode] === ROLE[p][1], gen = p === "A0" && st.generator, [lo, hi, rd] = row.querySelectorAll("button"), on = st.status === "connected";
+    lo.textContent = t("low"); hi.textContent = t("high"); rd.textContent = t("read"); lo.setAttribute("aria-pressed", set === 0); hi.setAttribute("aria-pressed", set === 1); lo.disabled = hi.disabled = !on || mine || !!gen; rd.disabled = !on || !!gen;
+    row.querySelector("em").textContent = gen ? t("pinUsed", {mode: t("gen")}) : mine ? t("pinUsed", {mode: st.mode}) : readings[p] !== undefined && set === undefined ? t("reads", {v: readings[p] ? t("high") : t("low")}) : ROLE[p][0] !== p ? ROLE[p][0] : ""; }
+}
+
+/* --- frame --- */
+$("connect").onclick = () => call("connect", st.status === "paused"); $("alloff").onclick = async () => { $("owLive").checked = $("senseLive").checked = false; await act("all_off"); };
+document.querySelector("#message button").onclick = () => say(""); all("#voltPause, #termClear").forEach(b => b.dataset.local = "");
+const history = []; let back = 0;
+$("rawForm").onsubmit = e => { e.preventDefault(); const s = $("raw").value.trim(); if (!s) return; history.push(s); back = 0; $("raw").value = ""; act("raw", s); };
+$("raw").onkeydown = e => { if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); back = Math.max(0, Math.min(history.length, back + (e.key === "ArrowUp" ? 1 : -1))); $("raw").value = back ? history[history.length - back] : ""; } };
+$("rawStop").onclick = () => call("stop");
+$("voltChart").onmousemove = e => { $("voltChart").mouse = e.offsetX; }; $("voltChart").onmouseleave = () => { $("voltChart").mouse = undefined; };
+addEventListener("resize", () => { drawWave(); sense.draw(); drawOw(); drawVolts(); });
+drawBoard(); drawGrid(); words();
+if (window.pywebview?.api?.poll) poll(); else addEventListener("pywebviewready", poll);
+</script>
+</body>
+</html>

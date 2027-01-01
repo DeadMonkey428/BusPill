@@ -62,4 +62,4 @@ Command mode has a PC test with simulated chips: see the top of `test/test_tools
 
 Status: UART (up to 921600 baud), menu and DTR/RTS are tested on the board with TX and RX bridged. SPI output
 (CS, SCK, MOSI) is checked with a logic analyzer, SPI input with MOSI and MISO bridged, neither yet with a real SPI chip.
-I2C is only tested against simulated chips, auto-reset not yet with a real ESP32.
+I2C scan, write and read are tested with an SSD1306 display. Auto-reset is not yet tested with a real ESP32.
